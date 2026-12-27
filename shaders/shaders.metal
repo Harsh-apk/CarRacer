@@ -68,6 +68,7 @@ inline float noise2(float2 p) {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
+<<<<<<< HEAD
 inline float2 hash22(float2 p) {
     float3 p3 = fract(float3(p.xyx) * float3(0.1031f, 0.1030f, 0.0973f));
     p3 += dot(p3, p3.yzx + 33.33f);
@@ -132,6 +133,102 @@ inline float3 evaluateWaterCaustics(float2 worldXZ,
     float3 primary = float3(cR, cG, cB);
     float3 nodes = primary * c2 * 1.15f;
     return clamp(primary * 0.62f + float3(c2) * 0.34f + nodes, 0.0f, 1.85f);
+}
+
+// Directional Fresnel rim lighting: blends sun-backlit scattering, sky-hemisphere silhouette
+// separation, night neon readability, and per-material edge sharpness.
+inline float3 evaluateFresnelRim(float3 N,
+                                 float3 V,
+                                 float3 L,
+                                 float3 albedo,
+                                 float metallic,
+                                 float roughness,
+                                 float shadow,
+                                 float dist,
+                                 int matKind,
+                                 constant FrameUniforms& frame) {
+    float NdotV = clamp(dot(N, V), 0.0f, 1.0f);
+    float night = frame.groundAmbient.w;
+    float boost = frame.skyHorizon.w;
+    float distFade = exp(-dist * 0.0022f);
+
+    // Per-material Fresnel exponent & intensity
+    float rimPow = 4.0f;
+    float rimAmp = 0.0f;
+    float edgeLo = 0.14f;
+    float edgeHi = 0.88f;
+    if (matKind == 2) {        // Car paint clearcoat: crisp sculpted automotive silhouette
+        rimPow = mix(3.0f, 3.6f, roughness);
+        rimAmp = 0.62f;
+        edgeLo = 0.10f;
+        edgeHi = 0.82f;
+    } else if (matKind == 3) { // Glass: sleek wide grazing reflection rim
+        rimPow = 2.6f;
+        rimAmp = 0.48f;
+        edgeLo = 0.08f;
+        edgeHi = 0.85f;
+    } else if (matKind == 4) { // Alloy metal / guardrails: sharp metallic edge glint
+        rimPow = 3.8f;
+        rimAmp = 0.44f;
+        edgeLo = 0.14f;
+        edgeHi = 0.86f;
+    } else if (matKind == 6) { // Foliage: soft backlit translucent sun rim
+        rimPow = 2.8f;
+        rimAmp = 0.34f;
+        edgeLo = 0.12f;
+        edgeHi = 0.90f;
+    } else if (matKind == 0) { // Matte rocks / curbs / props: subtle atmospheric edge lift
+        rimPow = 4.6f;
+        rimAmp = 0.14f;
+        edgeLo = 0.22f;
+        edgeHi = 0.92f;
+    } else if (matKind == 1) { // Asphalt: restrained grazing horizon sheen
+        rimPow = 5.0f;
+        rimAmp = 0.08f;
+        edgeLo = 0.28f;
+        edgeHi = 0.94f;
+    } else {
+        return float3(0.0f);
+    }
+
+    float fres = pow(1.0f - NdotV, rimPow);
+    float rimMask = smoothstep(edgeLo, edgeHi, fres);
+
+    // Sun-backlit directional wrap (peaks when rim edge catches sun from behind/side)
+    float viewOppSun = clamp(dot(-V, L) * 0.5f + 0.5f, 0.0f, 1.0f);
+    float sideSun = clamp(dot(N, L) * 0.35f + 0.65f, 0.0f, 1.0f);
+    float sunRimWeight = pow(viewOppSun, 2.0f) * sideSun * mix(0.32f, 1.0f, shadow);
+    float3 sunRimCol = frame.sunColor.rgb * (1.0f - night * 0.45f) * (1.15f * sunRimWeight);
+
+    // Cool sky-hemisphere silhouette fill (keeps upper curves separated from background)
+    float skyUp = smoothstep(-0.18f, 0.78f, N.y);
+    float3 skyRimCol = mix(frame.skyHorizon.rgb, frame.skyZenith.rgb, 0.42f)
+                     * mix(0.28f, 0.72f, skyUp)
+                     * mix(0.62f, 0.48f, night);
+
+    float3 rimColor = sunRimCol + skyRimCol;
+
+    // Tint metallic & foliage rims naturally
+    if (matKind == 4) {
+        rimColor *= mix(float3(1.0f), albedo * 1.18f + float3(0.08f), metallic * 0.55f);
+    } else if (matKind == 6) {
+        rimColor = mix(rimColor, albedo * frame.sunColor.rgb * 1.25f, 0.65f);
+    }
+
+    // Night readability neon-cyan rim on cars & alloy metal (Neon Harbor)
+    if (night > 0.2f && (matKind == 2 || matKind == 4)) {
+        float3 neonRim = mix(float3(0.16f, 0.76f, 1.0f), frame.skyHorizon.rgb, 0.20f);
+        float nightWeight = smoothstep(0.2f, 0.85f, night) * mix(0.45f, 1.0f, skyUp);
+        rimColor += neonRim * (0.72f * nightWeight);
+    }
+
+    // Subtle energized rim pulse on cars/trim while nitro boosting
+    if (boost > 0.02f && (matKind == 2 || matKind == 4)) {
+        float3 boostTint = mix(float3(0.16f, 0.82f, 1.0f), float3(1.0f, 0.55f, 0.18f), 0.35f);
+        rimColor += boostTint * (boost * 0.22f);
+    }
+
+    return rimColor * (rimMask * rimAmp * distFade);
 }
 
 inline float3 evaluateSky(float3 dir, constant FrameUniforms& frame) {
@@ -497,7 +594,7 @@ fragment float4 scene_fragment(SceneOut in [[stage_in]],
     float3 specTint = mix(float3(1.0f), albedo, metallic);
     float3 specular = specTint * frame.sunColor.rgb * specPow * shadow * max(NdotL, 0.08f) * 1.5f;
 
-    // Environment sky reflection & Fresnel rim (makes GT cars & windshields look gorgeous!)
+    // Environment sky reflection & directional Fresnel rim lighting
     float3 reflDir = reflect(-V, N);
     float3 envRefl = evaluateSky(reflDir, frame);
     float fresnel = pow(1.0f - NdotV, (matKind == 3 ? 2.5f : 4.2f));
@@ -507,12 +604,8 @@ fragment float4 scene_fragment(SceneOut in [[stage_in]],
     else if (matKind == 4) reflAmt = 0.25f + fresnel * 0.48f;  // Alloy metal/rails
     else if (matKind == 1) reflAmt = fresnel * (night > 0.4f ? 0.22f : 0.09f); // Road grazing sheen
 
-    float3 col = ambient + diffuse + specular + envRefl * reflAmt;
-
-    // Subtle cool rim light at night for car readability in Neon Harbor
-    if (night > 0.4f && (matKind == 2 || matKind == 4)) {
-        col += float3(0.18f, 0.72f, 0.98f) * fresnel * 0.45f * night;
-    }
+    float3 rimLight = evaluateFresnelRim(N, V, L, albedo, metallic, roughness, shadow, dist, matKind, frame);
+    float3 col = ambient + diffuse + specular + envRefl * reflAmt + rimLight;
 
     // Foliage gentle backlit wrap
     if (matKind == 6) {
