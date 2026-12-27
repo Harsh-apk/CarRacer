@@ -62,6 +62,118 @@ inline float noise2(float2 p) {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
+// Interleaved Gradient Noise for banding-free raymarch jitter
+inline float fogIGN(float2 screenPos) {
+    return fract(52.9829189f * fract(dot(screenPos, float2(0.06711056f, 0.00583715f))));
+}
+
+// Henyey-Greenstein phase function for physically motivated forward sun-scattering
+inline float henyeyGreenstein(float cosTheta, float g) {
+    float g2 = g * g;
+    float denom = max(1.0f + g2 - 2.0f * g * cosTheta, 0.05f);
+    return (1.0f - g2) / (12.5663706f * denom * sqrt(denom));
+}
+
+// Cheap animated height-stratified mist density field (zero extra textures)
+inline float sampleFogDensity(float3 p, constant FrameUniforms& frame) {
+    float t = frame.cameraPos.w;
+    float baseHeight = frame.fogColor.w + 2.5f;
+    float h = max(p.y - baseHeight, 0.0f);
+    float night = frame.groundAmbient.w;
+    float falloff = mix(0.036f, 0.048f, night);
+    float heightFactor = exp(-h * falloff);
+
+    // Slow drifting wind wisps layered by altitude
+    float2 drift1 = p.xz * 0.011f + float2(t * 0.018f, t * 0.009f);
+    float2 drift2 = p.xz * 0.024f - float2(t * 0.013f, -t * 0.016f) + float2(p.y * 0.035f, 0.0f);
+    float wisp = noise2(drift1) * 0.65f + noise2(drift2) * 0.35f;
+    float densityScale = mix(0.62f, 1.38f, smoothstep(0.22f, 0.85f, wisp));
+
+    return frame.sunColor.w * mix(3.2f, 4.4f, night) * heightFactor * densityScale;
+}
+
+// Shadow-map visibility sample for volumetric god rays (soft fade at shadow bounds)
+inline float sampleVolumetricVisibility(float3 p,
+                                        constant FrameUniforms& frame,
+                                        depth2d<float> shadowMap,
+                                        sampler shadowSampler) {
+    float4 lsPos = frame.lightViewProj * float4(p, 1.0f);
+    float3 ndc = lsPos.xyz / max(lsPos.w, 1e-5f);
+    float2 uv = float2(ndc.x * 0.5f + 0.5f, -ndc.y * 0.5f + 0.5f);
+    float edgeDist = min(min(uv.x, 1.0f - uv.x), min(uv.y, 1.0f - uv.y));
+    if (edgeDist <= 0.005f || ndc.z <= 0.0f || ndc.z >= 1.0f) {
+        return 1.0f;
+    }
+    float vis = shadowMap.sample_compare(shadowSampler, uv, ndc.z - 0.002f);
+    float fade = smoothstep(0.005f, 0.12f, edgeDist);
+    return mix(1.0f, vis, fade);
+}
+
+// Hybrid raymarched volumetric fog (god rays + height mist) + smooth far exponential haze
+inline float3 applyVolumetricFog(float3 sceneCol,
+                                 float3 worldPos,
+                                 float2 screenPos,
+                                 float fogStrength,
+                                 constant FrameUniforms& frame,
+                                 depth2d<float> shadowMap,
+                                 sampler shadowSampler) {
+    float3 camPos = frame.cameraPos.xyz;
+    float3 toFrag = worldPos - camPos;
+    float dist = max(length(toFrag), 1e-4f);
+    float3 rayDir = toFrag / dist;
+    float3 L = normalize(frame.sunDir.xyz);
+    float night = frame.groundAmbient.w;
+
+    float cosTheta = dot(rayDir, L);
+    float hg = henyeyGreenstein(cosTheta, mix(0.62f, 0.48f, night));
+    // Normalize/shape phase response so sunlit shafts pop without washing out the sky
+    float sunPhase = clamp(hg * 1.45f, 0.08f, 1.65f);
+
+    float3 ambientFogCol = mix(frame.fogColor.rgb, frame.skyHorizon.rgb, 0.28f);
+    float3 sunScatterCol = frame.sunColor.rgb * sunPhase * mix(1.18f, 0.52f, night);
+
+    // 10-step jittered raymarch over foreground/midground for crepuscular light shafts
+    constexpr int kSteps = 10;
+    float marchDist = min(dist, 260.0f);
+    float stepLen = marchDist / float(kSteps);
+    float jitter = fogIGN(screenPos);
+
+    float transmittance = 1.0f;
+    float3 scatter = float3(0.0f);
+    for (int i = 0; i < kSteps; ++i) {
+        float t = (float(i) + jitter) * stepLen;
+        float3 p = camPos + rayDir * t;
+        float density = sampleFogDensity(p, frame) * fogStrength;
+        if (density <= 1e-5f) continue;
+
+        float vis = sampleVolumetricVisibility(p, frame, shadowMap, shadowSampler);
+        float stepTrans = exp(-density * stepLen);
+        float scatterAmt = transmittance * (1.0f - stepTrans);
+
+        // Ambient mist fills everywhere; sunlit shafts glow brightly along unoccluded rays
+        float3 stepLight = ambientFogCol * 0.78f + sunScatterCol * (0.28f + 0.92f * vis);
+        scatter += stepLight * scatterAmt;
+        transmittance *= stepTrans;
+    }
+
+    // Smooth analytical distance haze beyond marchDist so distant horizons stay seamless
+    float farDist = max(dist - marchDist, 0.0f);
+    if (farDist > 0.0f) {
+        float avgY = 0.5f * (camPos.y + worldPos.y);
+        float farH = max(avgY - (frame.fogColor.w + 2.5f), 0.0f);
+        float farHeightScale = exp(-farH * 0.018f);
+        float farDensity = frame.sunColor.w * fogStrength * mix(0.95f, 1.15f, night) * farHeightScale;
+        float farFogAmt = 1.0f - exp(-pow(farDist * farDensity, 1.38f));
+        float3 farFogCol = ambientFogCol + frame.sunColor.rgb * (pow(max(cosTheta, 0.0f), 6.0f) * 0.24f * (1.0f - night * 0.72f));
+        scatter += farFogCol * (transmittance * farFogAmt);
+        transmittance *= (1.0f - farFogAmt);
+    }
+
+    // Cap maximum fog opacity slightly so silhouettes remain readable
+    transmittance = clamp(transmittance, 0.08f, 1.0f);
+    return sceneCol * transmittance + scatter * 0.92f;
+}
+
 inline float3 evaluateSky(float3 dir, constant FrameUniforms& frame) {
     float3 d = normalize(dir);
     float h = clamp(d.y, 0.0f, 1.0f);
@@ -131,6 +243,13 @@ fragment float4 sky_fragment(SkyOut in [[stage_in]],
     float4 farPt = frame.invViewProj * float4(in.ndc, 1.0f, 1.0f);
     float3 worldDir = normalize(farPt.xyz / farPt.w - frame.cameraPos.xyz);
     float3 col = evaluateSky(worldDir, frame);
+    // Low horizon atmospheric mist band matching volumetric valley haze
+    float night = frame.groundAmbient.w;
+    float mistBand = exp(-max(worldDir.y, 0.0f) * mix(9.5f, 12.0f, night));
+    float cosTheta = max(dot(worldDir, normalize(frame.sunDir.xyz)), 0.0f);
+    float3 mistCol = mix(frame.fogColor.rgb, frame.skyHorizon.rgb, 0.30f)
+                   + frame.sunColor.rgb * (pow(cosTheta, 5.0f) * 0.26f * (1.0f - night * 0.72f));
+    col = mix(col, mistCol, mistBand * mix(0.42f, 0.52f, night));
     col = acesToneMap(col * frame.screenParams.w);
     return float4(col, 1.0f);
 }
@@ -235,8 +354,7 @@ fragment float4 scene_fragment(SceneOut in [[stage_in]],
         float3 col = mix(baseWater, refl, clamp(0.18f + fresnel * 0.78f, 0.0f, 0.92f));
         col += frame.sunColor.rgb * spec;
 
-        float fogAmt = 1.0f - exp(-pow(dist * frame.sunColor.w * 0.78f, 2.0f));
-        col = mix(col, frame.fogColor.rgb, clamp(fogAmt, 0.0f, 1.0f));
+        col = applyVolumetricFog(col, in.worldPos, in.pos.xy, 0.85f, frame, shadowMap, shadowSampler);
         col = acesToneMap(col * frame.screenParams.w);
         return float4(col, 0.94f);
     }
@@ -244,8 +362,7 @@ fragment float4 scene_fragment(SceneOut in [[stage_in]],
     // Pure emissive (headlights, brake lights, neon trims, countdown pods, flames)
     if (matKind == 5) {
         float3 em = albedo * obj.tint.w;
-        float fogAmt = 1.0f - exp(-pow(dist * frame.sunColor.w * 0.55f, 2.0f));
-        em = mix(em, frame.fogColor.rgb * 0.8f, clamp(fogAmt * 0.6f, 0.0f, 1.0f));
+        em = applyVolumetricFog(em, in.worldPos, in.pos.xy, 0.48f, frame, shadowMap, shadowSampler);
         float3 mapped = acesToneMap(em * frame.screenParams.w);
         return float4(mapped, obj.tint.a);
     }
@@ -303,11 +420,8 @@ fragment float4 scene_fragment(SceneOut in [[stage_in]],
         col += albedo * frame.sunColor.rgb * wrap * 0.16f * shadow;
     }
 
-    // Exponential squared atmospheric fog + subtle sun inscatter
-    float fogAmt = 1.0f - exp(-pow(dist * frame.sunColor.w, 1.75f));
-    float sunInscatter = pow(max(dot(-V, L), 0.0f), 6.0f) * 0.25f * (1.0f - night * 0.7f);
-    float3 fogCol = frame.fogColor.rgb + frame.sunColor.rgb * sunInscatter;
-    col = mix(col, fogCol, clamp(fogAmt, 0.0f, 0.92f));
+    // Shadow-aware raymarched volumetric fog & crepuscular sun shafts
+    col = applyVolumetricFog(col, in.worldPos, in.pos.xy, 1.0f, frame, shadowMap, shadowSampler);
 
     col = acesToneMap(col * frame.screenParams.w);
     return float4(col, in.color.a * obj.tint.a);
