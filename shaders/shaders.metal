@@ -19,6 +19,7 @@ struct FrameUniforms {
     float4x4 invViewProj;
     float4x4 lightViewProj;     // Cascade 0 (near, crisp)
     float4x4 lightViewProjFar;  // Cascade 1 (far, wide)
+    float4x4 reflViewProj;
     float4 cameraPos;           // xyz = pos, w = time
     float4 sunDir;              // xyz = toward sun, w = sunIntensity
     float4 sunColor;            // rgb, w = fogDensity
@@ -29,6 +30,8 @@ struct FrameUniforms {
     float4 screenParams;        // x = width, y = height, z = speedNorm, w = exposure
     float4 shadowParams;        // x = nearHalfExtent, y = farHalfExtent, z = penumbraSoftness, w = shadowStrength
     float4 shadowTexelInfo;     // x = nearWorldPerTexel, y = farWorldPerTexel, z = nearDepthSpan, w = farDepthSpan
+    float4 clipPlane;           // xyz = clip normal, w = offset (discard when dot(pos, xyz) + w < 0)
+    float4 reflParams;          // x = planarReflEnabled, y = isReflectionPass, z = waterLevel, w = distortScale
 };
 
 struct ObjectUniforms {
@@ -134,7 +137,9 @@ fragment float4 sky_fragment(SkyOut in [[stage_in]],
     float4 farPt = frame.invViewProj * float4(in.ndc, 1.0f, 1.0f);
     float3 worldDir = normalize(farPt.xyz / farPt.w - frame.cameraPos.xyz);
     float3 col = evaluateSky(worldDir, frame);
-    col = acesToneMap(col * frame.screenParams.w);
+    if (frame.reflParams.y < 0.5f) {
+        col = acesToneMap(col * frame.screenParams.w);
+    }
     return float4(col, 1.0f);
 }
 
@@ -310,9 +315,15 @@ fragment float4 scene_fragment(SceneOut in [[stage_in]],
                                constant ObjectUniforms& obj [[buffer(2)]],
                                texture2d<float> albedoTex [[texture(0)]],
                                depth2d_array<float> shadowMap [[texture(1)]],
+                               texture2d<float> reflectionTex [[texture(2)]],
                                sampler texSampler [[sampler(0)]],
                                sampler shadowSampler [[sampler(1)]],
-                               sampler shadowDepthSampler [[sampler(2)]]) {
+                               sampler reflSampler [[sampler(2)]],
+                               sampler shadowDepthSampler [[sampler(3)]]) {
+    const bool isReflPass = (frame.reflParams.y > 0.5f);
+    if (isReflPass && (dot(in.worldPos, frame.clipPlane.xyz) + frame.clipPlane.w) < 0.0f) {
+        discard_fragment();
+    }
     float3 V = normalize(frame.cameraPos.xyz - in.worldPos);
     float3 N = normalize(in.worldNormal);
     float3 L = normalize(frame.sunDir.xyz);
@@ -327,7 +338,7 @@ fragment float4 scene_fragment(SceneOut in [[stage_in]],
     float4 texSample = albedoTex.sample(texSampler, in.uv);
     float3 albedo = texSample.rgb * in.color.rgb * obj.tint.rgb;
 
-    // Animated glistening water surface!
+    // Animated glistening water surface with planar reflection!
     if (texKind == 6) {
         float t = frame.cameraPos.w;
         float2 p = in.worldPos.xz * 0.055f;
@@ -335,16 +346,30 @@ fragment float4 scene_fragment(SceneOut in [[stage_in]],
         float w2 = cos(p.y * 2.6f - t * 1.2f + sin(p.x * 1.9f + t * 1.1f));
         float3 wN = normalize(float3(w1 * 0.08f, 1.0f, w2 * 0.08f));
         float fresnel = pow(1.0f - max(dot(wN, V), 0.0f), 4.0f);
-        float3 refl = evaluateSky(reflect(-V, wN), frame);
+        float3 skyRefl = evaluateSky(reflect(-V, wN), frame);
+        float3 refl = skyRefl;
+        if (!isReflPass && frame.reflParams.x > 0.5f) {
+            float2 screenUV = in.pos.xy / max(frame.screenParams.xy, float2(1.0f));
+            float distFade = 1.0f / (1.0f + dist * 0.008f);
+            float2 distort = wN.xz * (frame.reflParams.w * distFade);
+            float2 reflUV = screenUV + distort;
+            float edgeX = smoothstep(0.0f, 0.04f, reflUV.x) * smoothstep(1.0f, 0.96f, reflUV.x);
+            float edgeY = smoothstep(0.0f, 0.04f, reflUV.y) * smoothstep(1.0f, 0.96f, reflUV.y);
+            float edgeMask = edgeX * edgeY;
+            float3 planarRefl = reflectionTex.sample(reflSampler, clamp(reflUV, 0.001f, 0.999f)).rgb;
+            refl = mix(skyRefl, planarRefl, edgeMask * frame.reflParams.x);
+        }
         float3 H = normalize(L + V);
         float spec = pow(max(dot(wN, H), 0.0f), 140.0f) * 2.2f;
         float3 baseWater = albedo * (0.55f + 0.45f * max(dot(wN, L), 0.0f));
-        float3 col = mix(baseWater, refl, clamp(0.18f + fresnel * 0.78f, 0.0f, 0.92f));
+        float3 col = mix(baseWater, refl, clamp(0.18f + fresnel * 0.78f, 0.0f, 0.94f));
         col += frame.sunColor.rgb * spec;
 
         float fogAmt = 1.0f - exp(-pow(dist * frame.sunColor.w * 0.78f, 2.0f));
         col = mix(col, frame.fogColor.rgb, clamp(fogAmt, 0.0f, 1.0f));
-        col = acesToneMap(col * frame.screenParams.w);
+        if (!isReflPass) {
+            col = acesToneMap(col * frame.screenParams.w);
+        }
         return float4(col, 0.94f);
     }
 
@@ -353,7 +378,7 @@ fragment float4 scene_fragment(SceneOut in [[stage_in]],
         float3 em = albedo * obj.tint.w;
         float fogAmt = 1.0f - exp(-pow(dist * frame.sunColor.w * 0.55f, 2.0f));
         em = mix(em, frame.fogColor.rgb * 0.8f, clamp(fogAmt * 0.6f, 0.0f, 1.0f));
-        float3 mapped = acesToneMap(em * frame.screenParams.w);
+        float3 mapped = isReflPass ? em : acesToneMap(em * frame.screenParams.w);
         return float4(mapped, obj.tint.a);
     }
 
@@ -415,7 +440,9 @@ fragment float4 scene_fragment(SceneOut in [[stage_in]],
     float3 fogCol = frame.fogColor.rgb + frame.sunColor.rgb * sunInscatter;
     col = mix(col, fogCol, clamp(fogAmt, 0.0f, 0.92f));
 
-    col = acesToneMap(col * frame.screenParams.w);
+    if (!isReflPass) {
+        col = acesToneMap(col * frame.screenParams.w);
+    }
     return float4(col, in.color.a * obj.tint.a);
 }
 

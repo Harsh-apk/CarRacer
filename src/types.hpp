@@ -58,6 +58,7 @@ struct alignas(16) FrameUniforms {
     Mat4 invViewProj;
     Mat4 lightViewProj;     // Cascade 0 (near, crisp)
     Mat4 lightViewProjFar;  // Cascade 1 (far, wide)
+    Mat4 reflViewProj;
     Vec4 cameraPos;         // xyz = pos, w = time
     Vec4 sunDir;            // xyz = normalized toward sun, w = sunIntensity
     Vec4 sunColor;          // rgb, w = fogDensity
@@ -68,6 +69,8 @@ struct alignas(16) FrameUniforms {
     Vec4 screenParams;      // x = width, y = height, z = speedNorm, w = exposure
     Vec4 shadowParams;      // x = nearHalfExtent, y = farHalfExtent, z = penumbraSoftness, w = shadowStrength
     Vec4 shadowTexelInfo;   // x = nearWorldPerTexel, y = farWorldPerTexel, z = nearDepthSpan, w = farDepthSpan
+    Vec4 clipPlane;         // xyz = clip normal, w = offset (discard when dot(pos, xyz) + w < 0)
+    Vec4 reflParams;        // x = planarReflEnabled, y = isReflectionPass, z = waterLevel, w = distortScale
 };
 
 struct alignas(16) ObjectUniforms {
