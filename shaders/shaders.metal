@@ -17,15 +17,18 @@ struct ParticleVertexIn {
 struct FrameUniforms {
     float4x4 viewProj;
     float4x4 invViewProj;
-    float4x4 lightViewProj;
-    float4 cameraPos;      // xyz = pos, w = time
-    float4 sunDir;         // xyz = toward sun, w = sunIntensity
-    float4 sunColor;       // rgb, w = fogDensity
-    float4 skyZenith;      // rgb, w = trackThemeId
-    float4 skyHorizon;     // rgb, w = boostVignette
-    float4 groundAmbient;  // rgb, w = nightFactor
-    float4 fogColor;       // rgb, w = waterLevel
-    float4 screenParams;   // x = width, y = height, z = speedNorm, w = exposure
+    float4x4 lightViewProj;     // Cascade 0 (near, crisp)
+    float4x4 lightViewProjFar;  // Cascade 1 (far, wide)
+    float4 cameraPos;           // xyz = pos, w = time
+    float4 sunDir;              // xyz = toward sun, w = sunIntensity
+    float4 sunColor;            // rgb, w = fogDensity
+    float4 skyZenith;           // rgb, w = trackThemeId
+    float4 skyHorizon;          // rgb, w = boostVignette
+    float4 groundAmbient;       // rgb, w = nightFactor
+    float4 fogColor;            // rgb, w = waterLevel
+    float4 screenParams;        // x = width, y = height, z = speedNorm, w = exposure
+    float4 shadowParams;        // x = nearHalfExtent, y = farHalfExtent, z = penumbraSoftness, w = shadowStrength
+    float4 shadowTexelInfo;     // x = nearWorldPerTexel, y = farWorldPerTexel, z = nearDepthSpan, w = farDepthSpan
 };
 
 struct ObjectUniforms {
@@ -143,11 +146,11 @@ struct ShadowOut {
 };
 
 vertex ShadowOut shadow_vertex(VertexIn in [[stage_in]],
-                               constant FrameUniforms& frame [[buffer(1)]],
+                               constant float4x4& lightViewProj [[buffer(1)]],
                                constant ObjectUniforms& obj [[buffer(2)]]) {
     float4 wp = obj.model * float4(in.pos, 1.0f);
     ShadowOut out;
-    out.pos = frame.lightViewProj * wp;
+    out.pos = lightViewProj * wp;
     return out;
 }
 
@@ -160,7 +163,6 @@ struct SceneOut {
     float3 worldNormal;
     float2 uv;
     float4 color;
-    float4 lightSpacePos;
 };
 
 vertex SceneOut scene_vertex(VertexIn in [[stage_in]],
@@ -175,37 +177,142 @@ vertex SceneOut scene_vertex(VertexIn in [[stage_in]],
     out.worldNormal = wn;
     out.uv = in.uv * obj.uvScale.xy;
     out.color = in.col;
-    out.lightSpacePos = frame.lightViewProj * wp;
     return out;
 }
 
-inline float sampleShadowPCF(float4 lightSpacePos,
-                             depth2d<float> shadowMap,
-                             sampler shadowSampler,
-                             float bias) {
-    float3 ndc = lightSpacePos.xyz / max(lightSpacePos.w, 1e-5f);
+// Interleaved Gradient Noise (Jimenez 2014) for clean, banding-free rotated PCF disks
+inline float interleavedGradientNoise(float2 screenPos) {
+    return fract(52.9829189f * fract(dot(screenPos, float2(0.06711056f, 0.00583715f))));
+}
+
+inline float2 vogelDiskSample(int idx, int count, float phi) {
+    constexpr float kGoldenAngle = 2.39996323f;
+    float r = sqrt((float(idx) + 0.5f) / float(count));
+    float theta = float(idx) * kGoldenAngle + phi;
+    return float2(cos(theta), sin(theta)) * r;
+}
+
+// PCSS-lite contact-hardening soft shadow filter for a single shadow cascade slice
+inline float sampleCascadeSoftShadow(float3 worldPos,
+                                     float3 N,
+                                     float3 L,
+                                     float4x4 lightVP,
+                                     uint slice,
+                                     float halfExtent,
+                                     float worldPerTexel,
+                                     float depthSpan,
+                                     float softness,
+                                     float rotAngle,
+                                     depth2d_array<float> shadowMap,
+                                     sampler shadowSampler,
+                                     sampler depthSampler,
+                                     thread float& outEdgeFade) {
+    float NdotL = clamp(dot(N, L), 0.0f, 1.0f);
+    float slope = 1.0f - NdotL;
+    // Normal-offset bias prevents acne on grazing walls while preserving tight tire/curb contact
+    float normalOffset = worldPerTexel * (0.65f + 1.85f * slope);
+    float4 lsPos = lightVP * float4(worldPos + N * normalOffset, 1.0f);
+    float3 ndc = lsPos.xyz / max(lsPos.w, 1e-5f);
     float2 uv = float2(ndc.x * 0.5f + 0.5f, -ndc.y * 0.5f + 0.5f);
-    if (uv.x < 0.01f || uv.x > 0.99f || uv.y < 0.01f || uv.y > 0.99f || ndc.z < 0.0f || ndc.z > 1.0f) {
+
+    float edgeDist = min(min(uv.x, 1.0f - uv.x), min(uv.y, 1.0f - uv.y));
+    outEdgeFade = smoothstep(0.005f, 0.14f, edgeDist);
+    if (edgeDist <= 0.005f || ndc.z <= 0.0f || ndc.z >= 1.0f) {
+        outEdgeFade = 0.0f;
         return 1.0f;
     }
-    float depth = ndc.z - bias;
-    float2 texel = float2(1.0f / float(shadowMap.get_width()), 1.0f / float(shadowMap.get_height()));
-    float sum = 0.0f;
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            sum += shadowMap.sample_compare(shadowSampler, uv + float2(x, y) * texel, depth);
+
+    float receiverBias = (slice == 0u ? 0.00028f : 0.00048f) + 0.00055f * slope;
+    float receiverDepth = ndc.z - receiverBias;
+    float uvScalePerMeter = 0.5f / halfExtent;
+
+    // 1. Fast 8-tap blocker search to scale penumbra with occluder distance
+    float searchRadiusUV = (0.85f * softness + (slice == 0u ? 0.35f : 0.70f)) * uvScalePerMeter;
+    float blockerSum = 0.0f;
+    int blockerCount = 0;
+    for (int i = 0; i < 8; ++i) {
+        float2 off = vogelDiskSample(i, 8, rotAngle) * searchRadiusUV;
+        float sDepth = shadowMap.sample(depthSampler, uv + off, slice);
+        if (sDepth < receiverDepth) {
+            blockerSum += sDepth;
+            blockerCount++;
         }
     }
-    return sum / 9.0f;
+
+    // Fully lit early-out
+    if (blockerCount == 0) {
+        return 1.0f;
+    }
+
+    // 2. Contact-hardening penumbra radius (crisp near ground, soft for tall towers/gantries)
+    float avgBlocker = blockerSum / float(blockerCount);
+    float occluderDistMeters = max(receiverDepth - avgBlocker, 0.0f) * depthSpan;
+    float minWorldRadius = worldPerTexel * (slice == 0u ? 1.8f : 1.5f) * softness;
+    float maxWorldRadius = (slice == 0u ? 0.95f : 2.10f) * softness;
+    float penumbraMeters = clamp(minWorldRadius + occluderDistMeters * 0.042f * softness,
+                                 minWorldRadius, maxWorldRadius);
+    float filterRadiusUV = penumbraMeters * uvScalePerMeter;
+
+    // 3. 16-tap IGN-rotated Vogel-disk hardware PCF (effective 64 bilinear depth comparisons)
+    float shadowSum = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        float2 off = vogelDiskSample(i, 16, rotAngle) * filterRadiusUV;
+        shadowSum += shadowMap.sample_compare(shadowSampler, uv + off, slice, receiverDepth);
+    }
+    return shadowSum * (1.0f / 16.0f);
+}
+
+inline float sampleCascadedSoftShadows(float3 worldPos,
+                                       float3 N,
+                                       float3 L,
+                                       float2 screenPos,
+                                       constant FrameUniforms& frame,
+                                       depth2d_array<float> shadowMap,
+                                       sampler shadowSampler,
+                                       sampler depthSampler) {
+    float rotAngle = interleavedGradientNoise(screenPos) * 6.2831853f;
+    float softness = frame.shadowParams.z;
+    float strength = frame.shadowParams.w;
+
+    // Cascade 0 (near high-res)
+    float nearFade = 0.0f;
+    float nearShadow = sampleCascadeSoftShadow(
+        worldPos, N, L,
+        frame.lightViewProj, 0u,
+        frame.shadowParams.x, frame.shadowTexelInfo.x, frame.shadowTexelInfo.z,
+        softness, rotAngle,
+        shadowMap, shadowSampler, depthSampler,
+        nearFade);
+
+    // Early out when safely inside Cascade 0
+    if (nearFade >= 0.999f) {
+        return mix(1.0f, nearShadow, strength);
+    }
+
+    // Cascade 1 (far wide coverage for tall buildings & upcoming turns)
+    float farFade = 0.0f;
+    float farShadow = sampleCascadeSoftShadow(
+        worldPos, N, L,
+        frame.lightViewProjFar, 1u,
+        frame.shadowParams.y, frame.shadowTexelInfo.y, frame.shadowTexelInfo.w,
+        softness, rotAngle,
+        shadowMap, shadowSampler, depthSampler,
+        farFade);
+
+    // Fade outer edge of Cascade 1 smoothly to lit (no hard box cutoff)
+    float farBlended = mix(1.0f, farShadow, farFade);
+    float combined = mix(farBlended, nearShadow, nearFade);
+    return mix(1.0f, combined, strength);
 }
 
 fragment float4 scene_fragment(SceneOut in [[stage_in]],
                                constant FrameUniforms& frame [[buffer(1)]],
                                constant ObjectUniforms& obj [[buffer(2)]],
                                texture2d<float> albedoTex [[texture(0)]],
-                               depth2d<float> shadowMap [[texture(1)]],
+                               depth2d_array<float> shadowMap [[texture(1)]],
                                sampler texSampler [[sampler(0)]],
-                               sampler shadowSampler [[sampler(1)]]) {
+                               sampler shadowSampler [[sampler(1)]],
+                               sampler shadowDepthSampler [[sampler(2)]]) {
     float3 V = normalize(frame.cameraPos.xyz - in.worldPos);
     float3 N = normalize(in.worldNormal);
     float3 L = normalize(frame.sunDir.xyz);
@@ -250,12 +357,11 @@ fragment float4 scene_fragment(SceneOut in [[stage_in]],
         return float4(mapped, obj.tint.a);
     }
 
-    // Shadow term (soft 3x3 PCF)
+    // Shadow term (2-cascade contact-hardening soft directional shadows)
     float shadow = 1.0f;
-    if (obj.uvScale.z > 0.5f) {
-        float NdotLRaw = dot(N, L);
-        float bias = clamp(0.0022f * (1.0f - max(NdotLRaw, 0.0f)) + 0.0007f, 0.0006f, 0.0045f);
-        shadow = sampleShadowPCF(in.lightSpacePos, shadowMap, shadowSampler, bias);
+    if (obj.uvScale.z > 0.5f && (dot(N, L) > -0.05f || matKind == 6)) {
+        shadow = sampleCascadedSoftShadows(in.worldPos, N, L, in.pos.xy,
+                                           frame, shadowMap, shadowSampler, shadowDepthSampler);
     }
 
     float NdotL = max(dot(N, L), 0.0f);

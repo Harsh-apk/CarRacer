@@ -63,8 +63,11 @@ private:
     // Samplers
     id<MTLSamplerState> texSampler_ = nil;
     id<MTLSamplerState> shadowSampler_ = nil;
+    id<MTLSamplerState> shadowDepthSampler_ = nil;
 
-    // Shadow map
+    // 2-cascade shadow map (MTLTextureType2DArray, 2048x2048 x 2 slices)
+    static constexpr uint32_t kShadowMapSize = 2048;
+    static constexpr uint32_t kShadowCascades = 2;
     id<MTLTexture> shadowMap_ = nil;
 
     // Track & car GPU assets
