@@ -829,3 +829,33 @@ fragment float4 vignette_fragment(SkyOut in [[stage_in]],
     float3 col = mix(float3(0.12f, 0.78f, 1.0f), float3(1.0f, 0.52f, 0.15f), 0.35f + 0.35f * sin(ang * 2.0f));
     return float4(col, clamp(lineAlpha + vig, 0.0f, 0.42f));
 }
+
+// ============================================================
+// 6. GPU Hardware Occlusion Proxy Pass (Depth-Only, No Color)
+// ============================================================
+struct OcclusionBox {
+    float4 boundsMin; // xyz = world min
+    float4 boundsMax; // xyz = world max
+};
+
+vertex float4 occlusion_vertex(uint vid [[vertex_id]],
+                               constant FrameUniforms& frame [[buffer(1)]],
+                               constant OcclusionBox& box [[buffer(2)]]) {
+    const float3 cubeCorners[36] = {
+        // -Z face
+        {0,0,0}, {1,1,0}, {1,0,0}, {0,0,0}, {0,1,0}, {1,1,0},
+        // +Z face
+        {0,0,1}, {1,0,1}, {1,1,1}, {0,0,1}, {1,1,1}, {0,1,1},
+        // -X face
+        {0,0,0}, {0,0,1}, {0,1,1}, {0,0,0}, {0,1,1}, {0,1,0},
+        // +X face
+        {1,0,0}, {1,1,1}, {1,0,1}, {1,0,0}, {1,1,0}, {1,1,1},
+        // -Y face
+        {0,0,0}, {1,0,0}, {1,0,1}, {0,0,0}, {1,0,1}, {0,0,1},
+        // +Y face
+        {0,1,0}, {1,1,1}, {1,1,0}, {0,1,0}, {0,1,1}, {1,1,1},
+    };
+    float3 corner = cubeCorners[vid];
+    float3 wp = mix(box.boundsMin.xyz, box.boundsMax.xyz, corner);
+    return frame.viewProj * float4(wp, 1.0f);
+}

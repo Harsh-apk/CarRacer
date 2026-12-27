@@ -83,7 +83,7 @@ MetalRenderer::MetalRenderer(id<MTLDevice> device, MTKView* view)
 
     lightPodMesh_ = uploadMesh(makeLightPodMesh());
 
-    // Pre-allocate triple-buffered dynamic particle & skid buffers (shared storage on Apple Silicon UMA = zero-copy!)
+    // Pre-allocate triple-buffered dynamic particle, skid & GPU occlusion visibility buffers
     const size_t maxVerts = 700 * 6;
     for (int i = 0; i < kFramesInFlight; ++i) {
         particleAlphaBuf_[i] = [device_ newBufferWithLength:maxVerts * sizeof(ParticleVertex)
@@ -92,7 +92,12 @@ MetalRenderer::MetalRenderer(id<MTLDevice> device, MTKView* view)
                                                     options:MTLResourceStorageModeShared];
         skidBuf_[i]          = [device_ newBufferWithLength:650 * 6 * sizeof(ParticleVertex)
                                                     options:MTLResourceStorageModeShared];
+        visibilityBuf_[i]    = [device_ newBufferWithLength:kMaxOcclusionQueries * sizeof(uint64_t)
+                                                    options:MTLResourceStorageModeShared];
+        uint64_t* vis = static_cast<uint64_t*>(visibilityBuf_[i].contents);
+        for (uint32_t q = 0; q < kMaxOcclusionQueries; ++q) vis[q] = 1;
     }
+    resetOcclusionState();
 }
 
 void MetalRenderer::createPipelines(MTKView* view) {
@@ -287,6 +292,18 @@ void MetalRenderer::createPipelines(MTKView* view) {
         vignettePipeline_ = [device_ newRenderPipelineStateWithDescriptor:d error:&err];
     }
 
+    // 9. GPU hardware occlusion proxy pipeline (vertex-only, color write disabled, depth read-only)
+    {
+        MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
+        d.vertexFunction = [lib newFunctionWithName:@"occlusion_vertex"];
+        d.colorAttachments[0].pixelFormat = colorFmt;
+        d.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+        d.depthAttachmentPixelFormat = depthFmt;
+        d.rasterSampleCount = msaa;
+        occlusionPipeline_ = [device_ newRenderPipelineStateWithDescriptor:d error:&err];
+        if (!occlusionPipeline_) NSLog(@"occlusionPipeline error: %@", err);
+    }
+
     // Depth stencil states
     {
         MTLDepthStencilDescriptor* ds = [[MTLDepthStencilDescriptor alloc] init];
@@ -437,7 +454,35 @@ MetalRenderer::GpuMesh MetalRenderer::uploadMesh(const MeshData& mesh) {
     gm.metallic = mesh.metallic;
     gm.clearcoat = mesh.clearcoat;
     gm.emissive = mesh.emissive;
+    if (!mesh.vertices.empty()) {
+        Vec3 bmin(mesh.vertices[0].px, mesh.vertices[0].py, mesh.vertices[0].pz);
+        Vec3 bmax = bmin;
+        for (const auto& v : mesh.vertices) {
+            bmin.x = std::min(bmin.x, v.px);
+            bmin.y = std::min(bmin.y, v.py);
+            bmin.z = std::min(bmin.z, v.pz);
+            bmax.x = std::max(bmax.x, v.px);
+            bmax.y = std::max(bmax.y, v.py);
+            bmax.z = std::max(bmax.z, v.pz);
+        }
+        gm.boundsMin = bmin;
+        gm.boundsMax = bmax;
+        gm.hasBounds = true;
+    }
     return gm;
+}
+
+void MetalRenderer::resetOcclusionState() {
+    for (int i = 0; i < kFramesInFlight; ++i) {
+        queryValid_[i] = false;
+        if (visibilityBuf_[i]) {
+            uint64_t* vis = static_cast<uint64_t*>(visibilityBuf_[i].contents);
+            for (uint32_t q = 0; q < kMaxOcclusionQueries; ++q) vis[q] = 1;
+        }
+    }
+    for (int c = 0; c < kNumCars; ++c) lastCarVisible_[c] = true;
+    for (uint32_t k = 0; k < kNumPodQueries; ++k) lastPodVisible_[k] = true;
+    occlusionWarmupFrames_ = kFramesInFlight;
 }
 
 void MetalRenderer::uploadTrack(const TrackData& track) {
@@ -451,6 +496,7 @@ void MetalRenderer::uploadTrack(const TrackData& track) {
             trackTextures_[i] = uploadCpuTexture(track.textures[i]);
         }
     }
+    resetOcclusionState();
 }
 
 void MetalRenderer::drawMesh(id<MTLRenderCommandEncoder> enc, const GpuMesh& mesh, const ObjectUniforms& obj) {
@@ -538,10 +584,90 @@ static Mat4 makeReflectY(float planeY) {
     return r;
 }
 
-void MetalRenderer::drawSceneOpaque(id<MTLRenderCommandEncoder> enc,
-                                    const GameEngine& game,
-                                    const TrackData& track,
-                                    const TrackThemeInfo& th) {
+// Extracts 6 inward-pointing clip-space frustum planes (Gribb-Hartmann, Metal NDC depth [0, 1]).
+MetalRenderer::Frustum MetalRenderer::extractFrustum(const Mat4& vp) {
+    const float* m = vp.m;
+    Vec4 row0(m[0], m[4], m[8],  m[12]);
+    Vec4 row1(m[1], m[5], m[9],  m[13]);
+    Vec4 row2(m[2], m[6], m[10], m[14]);
+    Vec4 row3(m[3], m[7], m[11], m[15]);
+    auto addP = [](const Vec4& a, const Vec4& b) -> Vec4 {
+        return {a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w};
+    };
+    auto subP = [](const Vec4& a, const Vec4& b) -> Vec4 {
+        return {a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w};
+    };
+    MetalRenderer::Frustum f;
+    f.planes[0] = addP(row3, row0); // left
+    f.planes[1] = subP(row3, row0); // right
+    f.planes[2] = addP(row3, row1); // bottom
+    f.planes[3] = subP(row3, row1); // top
+    f.planes[4] = row2;             // near (z >= 0)
+    f.planes[5] = subP(row3, row2); // far  (z <= w)
+    return f;
+}
+
+bool MetalRenderer::Frustum::intersectsAABB(const Vec3& bmin, const Vec3& bmax) const {
+    for (int i = 0; i < 6; ++i) {
+        const Vec4& p = planes[i];
+        float px = (p.x >= 0.0f) ? bmax.x : bmin.x;
+        float py = (p.y >= 0.0f) ? bmax.y : bmin.y;
+        float pz = (p.z >= 0.0f) ? bmax.z : bmin.z;
+        if (p.x * px + p.y * py + p.z * pz + p.w < 0.0f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static inline bool pointInAABB(const Vec3& pt, const Vec3& bmin, const Vec3& bmax) {
+    return pt.x >= bmin.x && pt.x <= bmax.x &&
+           pt.y >= bmin.y && pt.y <= bmax.y &&
+           pt.z >= bmin.z && pt.z <= bmax.z;
+}
+
+static inline void getCarWorldAABB(const CarState& car, Vec3& outMin, Vec3& outMax) {
+    // Generous yaw-invariant box covering full GT body, wing, wheels & exhaust flames
+    constexpr float kHorizR = 3.05f;
+    outMin = {car.pos.x - kHorizR, car.pos.y - 0.30f, car.pos.z - kHorizR};
+    outMax = {car.pos.x + kHorizR, car.pos.y + 2.35f, car.pos.z + kHorizR};
+}
+
+static inline void getPodWorldAABB(const Vec3& pos, Vec3& outMin, Vec3& outMax) {
+    constexpr float kPodR = 0.65f;
+    outMin = {pos.x - kPodR, pos.y - kPodR, pos.z - kPodR};
+    outMax = {pos.x + kPodR, pos.y + kPodR, pos.z + kPodR};
+}
+
+struct alignas(16) OcclusionBoxUniform {
+    Vec4 boundsMin;
+    Vec4 boundsMax;
+};
+
+void MetalRenderer::drawTrackOccluders(id<MTLRenderCommandEncoder> enc, const Frustum* frustum) {
+    auto makeObj = [&](const Mat4& model, const GpuMesh& gm) {
+        ObjectUniforms ou;
+        ou.model = model;
+        ou.tint = {1.0f, 1.0f, 1.0f, (gm.material == MaterialKind::Emissive) ? gm.emissive : 1.0f};
+        ou.matParams = {gm.roughness, gm.metallic, gm.clearcoat, static_cast<float>(gm.material)};
+        ou.uvScale = {gm.uScale, gm.vScale, gm.receivesShadow ? 1.0f : 0.0f, static_cast<float>(gm.texture)};
+        return ou;
+    };
+
+    Mat4 idMat = Mat4::identity();
+    for (const auto& gm : trackMeshes_) {
+        if (gm.texture == TextureKind::Water) continue;
+        if (frustum && gm.hasBounds && !frustum->intersectsAABB(gm.boundsMin, gm.boundsMax)) continue;
+        drawMesh(enc, gm, makeObj(idMat, gm));
+    }
+}
+
+void MetalRenderer::drawDynamicActors(id<MTLRenderCommandEncoder> enc,
+                                      const GameEngine& game,
+                                      const TrackData& track,
+                                      const TrackThemeInfo& th,
+                                      const bool* carVisible,
+                                      const bool* podVisible) {
     auto makeObj = [&](const Mat4& model, const GpuMesh& gm, const Vec3& tint = {1, 1, 1}, float emissive = -1.0f) {
         ObjectUniforms ou;
         ou.model = model;
@@ -561,18 +687,13 @@ void MetalRenderer::drawSceneOpaque(id<MTLRenderCommandEncoder> enc,
         {-0.99f, 0.37f, -1.32f}, // rear right
     };
 
-    Mat4 idMat = Mat4::identity();
-    for (const auto& gm : trackMeshes_) {
-        if (gm.texture == TextureKind::Water) continue;
-        drawMesh(enc, gm, makeObj(idMat, gm));
-    }
-
     // Gantry Countdown Lights (5 red -> green pods!)
     {
         float cd = game.countdownTimer();
         bool isCounting = (game.phase() == GamePhase::Countdown || (game.phase() == GamePhase::Paused && cd > 0.0f));
         bool isGo = (game.phase() == GamePhase::Racing && game.buildHudSnapshot(60).goBannerTimer > 0.0f);
-        for (int k = 0; k < 5; ++k) {
+        for (uint32_t k = 0; k < kNumPodQueries; ++k) {
+            if (podVisible && !podVisible[k]) continue;
             Vec3 col(0.14f, 0.08f, 0.08f);
             float em = 0.6f;
             if (isCounting) {
@@ -591,7 +712,10 @@ void MetalRenderer::drawSceneOpaque(id<MTLRenderCommandEncoder> enc,
     }
 
     // GT Cars (body, accent, trim, glass, headlights, brake lights, 4 rotating wheels!)
-    for (const auto& car : game.cars()) {
+    const auto& cars = game.cars();
+    for (size_t i = 0; i < cars.size(); ++i) {
+        if (carVisible && i < kNumCars && !carVisible[i]) continue;
+        const auto& car = cars[i];
         const CarSpec& spec = kCarSpecs[car.specIndex];
         Mat4 carM = car.buildModelMatrix();
 
@@ -623,6 +747,36 @@ void MetalRenderer::drawSceneOpaque(id<MTLRenderCommandEncoder> enc,
             }
         }
     }
+}
+
+void MetalRenderer::drawSceneOpaque(id<MTLRenderCommandEncoder> enc,
+                                    const GameEngine& game,
+                                    const TrackData& track,
+                                    const TrackThemeInfo& th,
+                                    const Frustum* frustum) {
+    drawTrackOccluders(enc, frustum);
+
+    bool carVis[kNumCars];
+    bool podVis[kNumPodQueries];
+    for (size_t i = 0; i < kNumCars; ++i) {
+        if (!frustum || i >= game.cars().size()) {
+            carVis[i] = true;
+        } else {
+            Vec3 bmin, bmax;
+            getCarWorldAABB(game.cars()[i], bmin, bmax);
+            carVis[i] = frustum->intersectsAABB(bmin, bmax);
+        }
+    }
+    for (uint32_t k = 0; k < kNumPodQueries; ++k) {
+        if (!frustum) {
+            podVis[k] = true;
+        } else {
+            Vec3 bmin, bmax;
+            getPodWorldAABB(track.gantryLightPositions[k], bmin, bmax);
+            podVis[k] = frustum->intersectsAABB(bmin, bmax);
+        }
+    }
+    drawDynamicActors(enc, game, track, th, carVis, podVis);
 }
 
 void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
@@ -727,9 +881,20 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
         {-0.99f, 0.37f, -1.32f}, // rear right
     };
 
-    // --- PASS 1: 2-Cascade Shadow Map ---
+    // Detect camera teleport/cuts so stale occlusion results never cause pop-in
+    if (!hasPrevCamPos_ || lengthSq(cam.pos - prevCamPos_) > 625.0f) {
+        resetOcclusionState();
+    }
+    prevCamPos_ = cam.pos;
+    hasPrevCamPos_ = true;
+
+    const Frustum mainFrustum = extractFrustum(viewProj);
+    const Frustum reflFrustum = extractFrustum(reflViewProj);
+
+    // --- PASS 1: 2-Cascade Shadow Map (with light-frustum AABB culling) ---
     const Mat4 cascadeMatrices[kShadowCascades] = {lightViewProjNear, lightViewProjFar};
     for (uint32_t c = 0; c < kShadowCascades; ++c) {
+        const Frustum cascadeFrustum = extractFrustum(cascadeMatrices[c]);
         MTLRenderPassDescriptor* sp = [MTLRenderPassDescriptor renderPassDescriptor];
         sp.depthAttachment.texture = shadowMap_;
         sp.depthAttachment.slice = c;
@@ -747,10 +912,14 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
         Mat4 idMat = Mat4::identity();
         for (const auto& gm : trackMeshes_) {
             if (gm.texture == TextureKind::Water) continue;
+            if (gm.hasBounds && !cascadeFrustum.intersectsAABB(gm.boundsMin, gm.boundsMax)) continue;
             drawMeshShadow(enc, gm, makeObj(idMat, gm));
         }
 
         for (const auto& car : game.cars()) {
+            Vec3 bmin, bmax;
+            getCarWorldAABB(car, bmin, bmax);
+            if (!cascadeFrustum.intersectsAABB(bmin, bmax)) continue;
             Mat4 carM = car.buildModelMatrix();
             drawMeshShadow(enc, carMeshes_.body, makeObj(carM, carMeshes_.body));
             drawMeshShadow(enc, carMeshes_.accent, makeObj(carM, carMeshes_.accent));
@@ -798,6 +967,55 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
     if (!addVerts.empty())   std::memcpy(particleAddBuf_[slot].contents,   addVerts.data(),   addVerts.size() * sizeof(ParticleVertex));
     if (!skidVerts.empty())  std::memcpy(skidBuf_[slot].contents,          skidVerts.data(),  skidVerts.size() * sizeof(ParticleVertex));
 
+    // Read completed GPU occlusion visibility results from 3 frames ago (zero CPU stall!)
+    if (queryValid_[slot] && occlusionWarmupFrames_ == 0 && visibilityBuf_[slot]) {
+        const uint64_t* vis = static_cast<const uint64_t*>(visibilityBuf_[slot].contents);
+        for (size_t i = 0; i < kNumCars; ++i) {
+            lastCarVisible_[i] = (vis[kCarQueryBase + i] != 0);
+        }
+        for (uint32_t k = 0; k < kNumPodQueries; ++k) {
+            lastPodVisible_[k] = (vis[kPodQueryBase + k] != 0);
+        }
+    }
+    if (occlusionWarmupFrames_ > 0) --occlusionWarmupFrames_;
+
+    // Pre-cull dynamic actors with CPU frustum check + previous frame's GPU occlusion result
+    bool carDrawVisible[kNumCars];
+    bool carNeedsQuery[kNumCars];
+    Vec3 carBoxMin[kNumCars], carBoxMax[kNumCars];
+    const auto& cars = game.cars();
+    for (size_t i = 0; i < kNumCars; ++i) {
+        if (i >= cars.size()) {
+            carDrawVisible[i] = false;
+            carNeedsQuery[i] = false;
+            continue;
+        }
+        getCarWorldAABB(cars[i], carBoxMin[i], carBoxMax[i]);
+        bool inFrustum = mainFrustum.intersectsAABB(carBoxMin[i], carBoxMax[i]);
+        bool camInside = pointInAABB(cam.pos, carBoxMin[i], carBoxMax[i]);
+        // Never occlusion-cull player car (slot 0) to guarantee zero single-frame pop-in on camera cuts
+        bool allowOccCull = (i != 0) && !camInside && (occlusionWarmupFrames_ == 0);
+        carNeedsQuery[i] = (i != 0) && inFrustum && !camInside;
+        carDrawVisible[i] = inFrustum && (!allowOccCull || lastCarVisible_[i]);
+    }
+
+    bool podDrawVisible[kNumPodQueries];
+    bool podNeedsQuery[kNumPodQueries];
+    Vec3 podBoxMin[kNumPodQueries], podBoxMax[kNumPodQueries];
+    for (uint32_t k = 0; k < kNumPodQueries; ++k) {
+        getPodWorldAABB(track.gantryLightPositions[k], podBoxMin[k], podBoxMax[k]);
+        bool inFrustum = mainFrustum.intersectsAABB(podBoxMin[k], podBoxMax[k]);
+        bool camInside = pointInAABB(cam.pos, podBoxMin[k], podBoxMax[k]);
+        podNeedsQuery[k] = inFrustum && !camInside;
+        podDrawVisible[k] = inFrustum && (camInside || occlusionWarmupFrames_ > 0 || lastPodVisible_[k]);
+    }
+
+    // Seed visibility slots conservatively visible before issuing queries (for any skipped/frustum-culled slot)
+    if (visibilityBuf_[slot]) {
+        uint64_t* vis = static_cast<uint64_t*>(visibilityBuf_[slot].contents);
+        for (uint32_t q = 0; q < kMaxOcclusionQueries; ++q) vis[q] = 1;
+    }
+
     // --- PASS 2: Half-res Linear HDR Planar Reflection ---
     if (doReflection) {
         FrameUniforms rfu = fu;
@@ -841,12 +1059,15 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
         [enc setCullMode:MTLCullModeNone];
         [enc setVertexBytes:&rfu length:sizeof(FrameUniforms) atIndex:1];
         [enc setFragmentBytes:&rfu length:sizeof(FrameUniforms) atIndex:1];
-        drawSceneOpaque(enc, game, track, th);
+        drawSceneOpaque(enc, game, track, th, &reflFrustum);
 
         [enc endEncoding];
     }
 
-    // --- PASS 3: Main 3D Scene ---
+    // --- PASS 3: Main 3D Scene (with GPU hardware occlusion queries) ---
+    if (occlusionPipeline_ && visibilityBuf_[slot]) {
+        mainPassDesc.visibilityResultBuffer = visibilityBuf_[slot];
+    }
     id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:mainPassDesc];
     [enc setFragmentSamplerState:texSampler_ atIndex:0];
     [enc setFragmentSamplerState:shadowSampler_ atIndex:1];
@@ -863,13 +1084,48 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
     [enc setFragmentBytes:&fu length:sizeof(FrameUniforms) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-    // 3b. Opaque Track, Gantry Lights & GT Cars
+    // 3b. Opaque Static Track Occluders (populates hardware Z-buffer before proxy tests)
     [enc setRenderPipelineState:scenePipeline_];
     [enc setDepthStencilState:depthWrite_];
     [enc setCullMode:MTLCullModeNone];
     [enc setVertexBytes:&fu length:sizeof(FrameUniforms) atIndex:1];
     [enc setFragmentBytes:&fu length:sizeof(FrameUniforms) atIndex:1];
-    drawSceneOpaque(enc, game, track, th);
+    drawTrackOccluders(enc, &mainFrustum);
+
+    // 3b-ii. GPU Hardware Occlusion Proxy Queries (depth read-only, color write disabled)
+    if (occlusionPipeline_ && visibilityBuf_[slot]) {
+        [enc setRenderPipelineState:occlusionPipeline_];
+        [enc setDepthStencilState:depthReadOnly_];
+        [enc setCullMode:MTLCullModeNone];
+        [enc setVertexBytes:&fu length:sizeof(FrameUniforms) atIndex:1];
+
+        for (size_t i = 0; i < kNumCars; ++i) {
+            if (!carNeedsQuery[i]) continue;
+            OcclusionBoxUniform box = {Vec4(carBoxMin[i], 1.0f), Vec4(carBoxMax[i], 1.0f)};
+            [enc setVisibilityResultMode:MTLVisibilityResultModeBoolean
+                                  offset:(kCarQueryBase + i) * sizeof(uint64_t)];
+            [enc setVertexBytes:&box length:sizeof(OcclusionBoxUniform) atIndex:2];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:36];
+        }
+        for (uint32_t k = 0; k < kNumPodQueries; ++k) {
+            if (!podNeedsQuery[k]) continue;
+            OcclusionBoxUniform box = {Vec4(podBoxMin[k], 1.0f), Vec4(podBoxMax[k], 1.0f)};
+            [enc setVisibilityResultMode:MTLVisibilityResultModeBoolean
+                                  offset:(kPodQueryBase + k) * sizeof(uint64_t)];
+            [enc setVertexBytes:&box length:sizeof(OcclusionBoxUniform) atIndex:2];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:36];
+        }
+        [enc setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+        queryValid_[slot] = true;
+    }
+
+    // 3b-iii. Visible Dynamic Actors (GT cars & countdown pods passing frustum + GPU occlusion)
+    [enc setRenderPipelineState:scenePipeline_];
+    [enc setDepthStencilState:depthWrite_];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setVertexBytes:&fu length:sizeof(FrameUniforms) atIndex:1];
+    [enc setFragmentBytes:&fu length:sizeof(FrameUniforms) atIndex:1];
+    drawDynamicActors(enc, game, track, th, carDrawVisible, podDrawVisible);
 
     // 3c. Animated Water Plane (alpha blended, sampling planar reflection)
     Mat4 idMat = Mat4::identity();
@@ -877,6 +1133,7 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
     [enc setDepthStencilState:depthReadOnly_];
     for (const auto& gm : trackMeshes_) {
         if (gm.texture == TextureKind::Water) {
+            if (gm.hasBounds && !mainFrustum.intersectsAABB(gm.boundsMin, gm.boundsMax)) continue;
             drawMesh(enc, gm, makeObj(idMat, gm));
         }
     }
