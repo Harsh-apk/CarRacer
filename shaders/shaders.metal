@@ -62,6 +62,72 @@ inline float noise2(float2 p) {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
+inline float2 hash22(float2 p) {
+    float3 p3 = fract(float3(p.xyx) * float3(0.1031f, 0.1030f, 0.0973f));
+    p3 += dot(p3, p3.yzx + 33.33f);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+// Smooth cellular F2-F1 ridge web mimicking intersecting refracted light sheets
+inline float causticWeb(float2 p, float t) {
+    float2 n = floor(p);
+    float2 f = fract(p);
+    float f1 = 8.0f;
+    float f2 = 8.0f;
+    for (int j = -1; j <= 1; ++j) {
+        for (int i = -1; i <= 1; ++i) {
+            float2 g = float2(float(i), float(j));
+            float2 h = hash22(n + g);
+            float2 o = 0.5f + 0.42f * sin(t * 0.95f + 6.2831853f * h);
+            float2 r = g + o - f;
+            float d = dot(r, r);
+            if (d < f1) {
+                f2 = f1;
+                f1 = d;
+            } else if (d < f2) {
+                f2 = d;
+            }
+        }
+    }
+    float edge = sqrt(f2) - sqrt(f1);
+    return pow(clamp(1.0f - edge * 1.48f, 0.0f, 1.0f), 3.3f);
+}
+
+// Dual-layer domain-warped chromatic water caustics projected along refracted sun rays
+inline float3 evaluateWaterCaustics(float2 worldXZ,
+                                    float3 sunDir,
+                                    float depth,
+                                    float time) {
+    float3 sunRefr = refract(-normalize(sunDir), float3(0.0f, 1.0f, 0.0f), 0.75f);
+    float2 sunProj = sunRefr.xz / max(-sunRefr.y, 0.28f);
+    float2 baseP = worldXZ + sunProj * depth;
+
+    // Gentle orbital wave warp so filaments drift organically without tiling
+    float2 warp = float2(
+        sin(baseP.y * 0.24f + time * 0.72f) + 0.5f * cos(baseP.x * 0.19f - time * 0.58f),
+        cos(baseP.x * 0.22f - time * 0.65f) + 0.5f * sin(baseP.y * 0.27f + time * 0.52f)
+    ) * 0.55f;
+
+    float2 pA = (baseP + warp) * 0.145f;
+    // Rotate secondary layer ~37 deg for non-repeating interference nodes
+    float2 pB = float2(
+        baseP.x * 0.7986f - baseP.y * 0.6018f,
+        baseP.x * 0.6018f + baseP.y * 0.7986f
+    );
+    pB = (pB - warp * 0.65f) * 0.225f + float2(11.7f, 4.3f);
+
+    // Subtle chromatic dispersion along refracted sun direction
+    float2 disp = normalize(sunProj + float2(1e-4f, 0.0f)) * 0.032f;
+    float cR = causticWeb(pA + disp, time);
+    float cG = causticWeb(pA, time);
+    float cB = causticWeb(pA - disp, time);
+    float c2 = causticWeb(pB, -time * 0.78f);
+
+    float3 primary = float3(cR, cG, cB);
+    float3 nodes = primary * c2 * 1.15f;
+    return clamp(primary * 0.62f + float3(c2) * 0.34f + nodes, 0.0f, 1.85f);
+}
+
 inline float3 evaluateSky(float3 dir, constant FrameUniforms& frame) {
     float3 d = normalize(dir);
     float h = clamp(d.y, 0.0f, 1.0f);
@@ -220,25 +286,45 @@ fragment float4 scene_fragment(SceneOut in [[stage_in]],
     float4 texSample = albedoTex.sample(texSampler, in.uv);
     float3 albedo = texSample.rgb * in.color.rgb * obj.tint.rgb;
 
-    // Animated glistening water surface!
+    // Animated glistening water surface with refracted chromatic caustics!
     if (texKind == 6) {
         float t = frame.cameraPos.w;
+        float night = frame.groundAmbient.w;
         float2 p = in.worldPos.xz * 0.055f;
         float w1 = sin(p.x * 2.1f + t * 1.4f + cos(p.y * 1.7f - t * 0.9f));
         float w2 = cos(p.y * 2.6f - t * 1.2f + sin(p.x * 1.9f + t * 1.1f));
-        float3 wN = normalize(float3(w1 * 0.08f, 1.0f, w2 * 0.08f));
-        float fresnel = pow(1.0f - max(dot(wN, V), 0.0f), 4.0f);
+        float w3 = sin((p.x * 1.5f - p.y * 1.8f) * 2.4f + t * 2.1f) * 0.45f;
+        float3 wN = normalize(float3((w1 + w3) * 0.085f, 1.0f, (w2 - w3) * 0.085f));
+        float NdotV_w = max(dot(wN, V), 0.0f);
+        float fresnel = pow(1.0f - NdotV_w, 4.0f);
         float3 refl = evaluateSky(reflect(-V, wN), frame);
         float3 H = normalize(L + V);
         float spec = pow(max(dot(wN, H), 0.0f), 140.0f) * 2.2f;
-        float3 baseWater = albedo * (0.55f + 0.45f * max(dot(wN, L), 0.0f));
-        float3 col = mix(baseWater, refl, clamp(0.18f + fresnel * 0.78f, 0.0f, 0.92f));
-        col += frame.sunColor.rgb * spec;
+
+        // Project chromatic caustics onto a virtual shallow subsurface layer under the waves
+        float3 viewRefr = refract(-V, wN, 0.75f);
+        float virtualDepth = 2.8f;
+        float2 refrXZ = in.worldPos.xz + viewRefr.xz * (virtualDepth / max(-viewRefr.y, 0.25f));
+        float3 caustics = evaluateWaterCaustics(refrXZ, L, virtualDepth, t);
+        float causticFade = exp(-dist * 0.0042f) * (1.0f - clamp(fresnel * 1.15f, 0.0f, 1.0f));
+        float3 causticTint = mix(
+            frame.sunColor.rgb * float3(0.72f, 1.05f, 1.18f),
+            float3(0.32f, 0.72f, 1.0f),
+            night
+        );
+        float causticStrength = mix(0.68f, 0.30f, night) * causticFade;
+
+        // Deeper optical water tint + crisp sun-glint boost where caustic filaments converge
+        float3 baseWater = albedo * (0.50f + 0.50f * max(dot(wN, L), 0.0f));
+        float3 subsurface = baseWater + causticTint * caustics * causticStrength;
+        float3 col = mix(subsurface, refl, clamp(0.18f + fresnel * 0.78f, 0.0f, 0.92f));
+        float crestGlint = dot(caustics, float3(0.333f)) * 0.45f;
+        col += frame.sunColor.rgb * (spec * (1.0f + crestGlint));
 
         float fogAmt = 1.0f - exp(-pow(dist * frame.sunColor.w * 0.78f, 2.0f));
         col = mix(col, frame.fogColor.rgb, clamp(fogAmt, 0.0f, 1.0f));
         col = acesToneMap(col * frame.screenParams.w);
-        return float4(col, 0.94f);
+        return float4(col, 0.92f);
     }
 
     // Pure emissive (headlights, brake lights, neon trims, countdown pods, flames)
@@ -301,6 +387,34 @@ fragment float4 scene_fragment(SceneOut in [[stage_in]],
     if (matKind == 6) {
         float wrap = clamp(dot(N, L) * 0.5f + 0.5f, 0.0f, 1.0f);
         col += albedo * frame.sunColor.rgb * wrap * 0.16f * shadow;
+    }
+
+    // Submerged seabed & wet shoreline water caustics projected from world waterLevel
+    float waterLevel = frame.fogColor.w;
+    float subDepth = waterLevel - in.worldPos.y;
+    if (subDepth > -0.55f && matKind != 2 && matKind != 3) {
+        float cDistFade = exp(-dist * 0.0045f);
+        float upMask = clamp(N.y, 0.0f, 1.0f);
+        float lightMask = max(NdotL, 0.18f) * shadow;
+        float3 cTint = mix(
+            frame.sunColor.rgb * float3(0.70f, 1.06f, 1.20f),
+            float3(0.28f, 0.68f, 1.0f),
+            night
+        );
+        if (subDepth > 0.0f) {
+            // Beer-Lambert optical absorption (red fades fastest underwater)
+            float3 absorb = exp(-subDepth * float3(0.42f, 0.15f, 0.07f));
+            col *= mix(float3(1.0f), absorb, smoothstep(0.0f, 1.2f, subDepth));
+            float depthFade = smoothstep(0.0f, 0.35f, subDepth) * exp(-subDepth * 0.14f);
+            float3 caustics = evaluateWaterCaustics(in.worldPos.xz, L, subDepth, frame.cameraPos.w);
+            col += cTint * caustics * (mix(0.88f, 0.36f, night) * depthFade * upMask * lightMask * cDistFade);
+        } else {
+            // Subtle wet darkening & gentle lapping caustic sheen along banks right above waterline
+            float wetMask = smoothstep(-0.55f, 0.0f, subDepth);
+            col *= mix(1.0f, 0.72f, wetMask);
+            float3 caustics = evaluateWaterCaustics(in.worldPos.xz, L, 0.15f, frame.cameraPos.w);
+            col += cTint * caustics * (mix(0.18f, 0.08f, night) * wetMask * upMask * lightMask * cDistFade);
+        }
     }
 
     // Exponential squared atmospheric fog + subtle sun inscatter
