@@ -298,14 +298,24 @@ void MetalRenderer::createPipelines(MTKView* view) {
         sh.tAddressMode = MTLSamplerAddressModeClampToEdge;
         sh.compareFunction = MTLCompareFunctionLessEqual;
         shadowSampler_ = [device_ newSamplerStateWithDescriptor:sh];
+
+        MTLSamplerDescriptor* shDepth = [[MTLSamplerDescriptor alloc] init];
+        shDepth.minFilter = MTLSamplerMinMagFilterNearest;
+        shDepth.magFilter = MTLSamplerMinMagFilterNearest;
+        shDepth.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        shDepth.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        shadowDepthSampler_ = [device_ newSamplerStateWithDescriptor:shDepth];
     }
 
-    // 2048x2048 Shadow Map texture
+    // 2-Cascade 2048x2048 Shadow Map texture array (slice 0 = near, slice 1 = far)
     {
-        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
-                                                                                      width:2048
-                                                                                     height:2048
-                                                                                  mipmapped:NO];
+        MTLTextureDescriptor* td = [[MTLTextureDescriptor alloc] init];
+        td.textureType = MTLTextureType2DArray;
+        td.pixelFormat = MTLPixelFormatDepth32Float;
+        td.width = kShadowMapSize;
+        td.height = kShadowMapSize;
+        td.arrayLength = kShadowCascades;
+        td.mipmapLevelCount = 1;
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         td.storageMode = MTLStorageModePrivate;
         shadowMap_ = [device_ newTextureWithDescriptor:td];
@@ -425,6 +435,33 @@ static Mat4 invertMatrix(const Mat4& m) {
     return out;
 }
 
+// Builds a texel-snapped orthographic light view-projection matrix in light-view space
+// so directional shadow edges never shimmer or swim as the camera moves.
+static Mat4 buildCascadeLightVP(const Vec3& sunDir,
+                                const Vec3& focusPoint,
+                                float halfExtent,
+                                float depthSpan,
+                                uint32_t shadowSize,
+                                float& outWorldPerTexel) {
+    Vec3 upHint = (std::fabs(sunDir.y) > 0.99f) ? Vec3(0.0f, 0.0f, 1.0f) : Vec3(0.0f, 1.0f, 0.0f);
+    Vec3 f = -sunDir; // view direction (from light toward scene)
+    Vec3 s = normalize(cross(f, upHint));
+    Vec3 u = cross(s, f);
+
+    outWorldPerTexel = (2.0f * halfExtent) / static_cast<float>(shadowSize);
+    float lsX = dot(s, focusPoint);
+    float lsY = dot(u, focusPoint);
+    float lsZ = dot(sunDir, focusPoint);
+    float snappedX = std::floor(lsX / outWorldPerTexel + 0.5f) * outWorldPerTexel;
+    float snappedY = std::floor(lsY / outWorldPerTexel + 0.5f) * outWorldPerTexel;
+
+    Vec3 snappedCenter = s * snappedX + u * snappedY + sunDir * lsZ;
+    Vec3 lightEye = snappedCenter + sunDir * (depthSpan * 0.5f);
+    Mat4 lightView = Mat4::lookAt(lightEye, snappedCenter, upHint);
+    Mat4 lightProj = Mat4::ortho(-halfExtent, halfExtent, -halfExtent, halfExtent, 1.0f, depthSpan);
+    return lightProj * lightView;
+}
+
 void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
                            MTLRenderPassDescriptor* mainPassDesc,
                            const GameEngine& game,
@@ -443,16 +480,36 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
     Mat4 viewProj = proj * view;
     Mat4 invViewProj = invertMatrix(viewProj);
 
-    // Shadow frustum follows player smoothly!
+    // 2-cascade directional shadow frustums snapped strictly to light-space texel grids
     Vec3 sunDir = normalize(th.sunDir);
-    Vec3 shadowCenter = player.pos + player.forwardDir() * 14.0f;
-    // Snap slightly to reduce shadow shimmering
-    shadowCenter.x = std::floor(shadowCenter.x / 2.0f) * 2.0f;
-    shadowCenter.z = std::floor(shadowCenter.z / 2.0f) * 2.0f;
-    Vec3 lightEye = shadowCenter + sunDir * 140.0f;
-    Mat4 lightView = Mat4::lookAt(lightEye, shadowCenter, {0, 1, 0});
-    Mat4 lightProj = Mat4::ortho(-78.0f, 78.0f, -78.0f, 78.0f, 10.0f, 320.0f);
-    Mat4 lightViewProj = lightProj * lightView;
+    Vec3 fwd = player.forwardDir();
+    constexpr float kNearHalf = 34.0f;
+    constexpr float kFarHalf = 128.0f;
+    constexpr float kNearDepthSpan = 360.0f;
+    constexpr float kFarDepthSpan = 520.0f;
+    float nearTexelWorld = 0.0f;
+    float farTexelWorld = 0.0f;
+    Mat4 lightViewProjNear = buildCascadeLightVP(sunDir, player.pos + fwd * 14.0f,
+                                                 kNearHalf, kNearDepthSpan, kShadowMapSize, nearTexelWorld);
+    Mat4 lightViewProjFar  = buildCascadeLightVP(sunDir, player.pos + fwd * 52.0f,
+                                                 kFarHalf, kFarDepthSpan, kShadowMapSize, farTexelWorld);
+
+    // Theme-tuned penumbra softness & shadow contrast
+    // Solaris Bay (golden hour): warm, slightly wider soft shadows
+    // Alpine Pass (clear daylight): crisper close shadows, gentle distance softening
+    // Neon Harbor (twilight/night): very soft, diffused moonlight shadows
+    float shadowSoftness = 1.0f;
+    float shadowStrength = 1.0f;
+    if (th.id == 0) {
+        shadowSoftness = 1.35f;
+        shadowStrength = 1.0f;
+    } else if (th.id == 1) {
+        shadowSoftness = 1.00f;
+        shadowStrength = 1.0f;
+    } else {
+        shadowSoftness = 1.85f;
+        shadowStrength = 0.72f;
+    }
 
     float targetVig = (player.boosting && game.phase() == GamePhase::Racing) ? 1.0f : 0.0f;
     boostVignetteSmooth_ = lerpf(boostVignetteSmooth_, targetVig, 0.12f);
@@ -460,7 +517,8 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
     FrameUniforms fu;
     fu.viewProj = viewProj;
     fu.invViewProj = invViewProj;
-    fu.lightViewProj = lightViewProj;
+    fu.lightViewProj = lightViewProjNear;
+    fu.lightViewProjFar = lightViewProjFar;
     fu.cameraPos = Vec4(cam.pos, game.worldTime());
     fu.sunDir = Vec4(sunDir, 1.25f);
     fu.sunColor = Vec4(th.sunColor, th.fogDensity);
@@ -469,6 +527,8 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
     fu.groundAmbient = Vec4(th.groundAmbient, th.nightFactor);
     fu.fogColor = Vec4(th.fogColor, th.waterLevel);
     fu.screenParams = {width, height, clampf(std::fabs(player.speed) / 85.0f, 0.0f, 1.0f), th.exposure};
+    fu.shadowParams = {kNearHalf, kFarHalf, shadowSoftness, shadowStrength};
+    fu.shadowTexelInfo = {nearTexelWorld, farTexelWorld, kNearDepthSpan, kFarDepthSpan};
 
     auto makeObj = [&](const Mat4& model, const GpuMesh& gm, const Vec3& tint = {1, 1, 1}, float emissive = -1.0f) {
         ObjectUniforms ou;
@@ -489,10 +549,12 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
         {-0.99f, 0.37f, -1.32f}, // rear right
     };
 
-    // --- PASS 1: Shadow Map ---
-    {
+    // --- PASS 1: 2-Cascade Shadow Map ---
+    const Mat4 cascadeMatrices[kShadowCascades] = {lightViewProjNear, lightViewProjFar};
+    for (uint32_t c = 0; c < kShadowCascades; ++c) {
         MTLRenderPassDescriptor* sp = [MTLRenderPassDescriptor renderPassDescriptor];
         sp.depthAttachment.texture = shadowMap_;
+        sp.depthAttachment.slice = c;
         sp.depthAttachment.loadAction = MTLLoadActionClear;
         sp.depthAttachment.clearDepth = 1.0;
         sp.depthAttachment.storeAction = MTLStoreActionStore;
@@ -501,7 +563,8 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
         [enc setRenderPipelineState:shadowPipeline_];
         [enc setDepthStencilState:depthWrite_];
         [enc setCullMode:MTLCullModeNone];
-        [enc setVertexBytes:&fu length:sizeof(FrameUniforms) atIndex:1];
+        [enc setDepthBias:1.4f slopeScale:2.2f clamp:0.02f];
+        [enc setVertexBytes:&cascadeMatrices[c] length:sizeof(Mat4) atIndex:1];
 
         Mat4 idMat = Mat4::identity();
         for (const auto& gm : trackMeshes_) {
@@ -512,6 +575,7 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
         for (const auto& car : game.cars()) {
             Mat4 carM = car.buildModelMatrix();
             drawMeshShadow(enc, carMeshes_.body, makeObj(carM, carMeshes_.body));
+            drawMeshShadow(enc, carMeshes_.accent, makeObj(carM, carMeshes_.accent));
             drawMeshShadow(enc, carMeshes_.darkTrim, makeObj(carM, carMeshes_.darkTrim));
             drawMeshShadow(enc, carMeshes_.glass, makeObj(carM, carMeshes_.glass));
             for (int w = 0; w < 4; ++w) {
@@ -560,6 +624,7 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
     id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:mainPassDesc];
     [enc setFragmentSamplerState:texSampler_ atIndex:0];
     [enc setFragmentSamplerState:shadowSampler_ atIndex:1];
+    [enc setFragmentSamplerState:shadowDepthSampler_ atIndex:2];
     [enc setFragmentTexture:shadowMap_ atIndex:1];
 
     // 2a. Sky Dome

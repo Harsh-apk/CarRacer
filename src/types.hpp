@@ -56,15 +56,18 @@ enum class MaterialKind : uint32_t {
 struct alignas(16) FrameUniforms {
     Mat4 viewProj;
     Mat4 invViewProj;
-    Mat4 lightViewProj;
-    Vec4 cameraPos;      // xyz = pos, w = time
-    Vec4 sunDir;         // xyz = normalized toward sun, w = sunIntensity
-    Vec4 sunColor;       // rgb, w = fogDensity
-    Vec4 skyZenith;      // rgb, w = trackThemeId (0=downtown, 1=coastal, 2=midnight rain)
-    Vec4 skyHorizon;     // rgb, w = boostVignette
-    Vec4 groundAmbient;  // rgb, w = nightFactor (0=day/afternoon, 1=night)
-    Vec4 fogColor;       // rgb, w = wetness [0..1]
-    Vec4 screenParams;   // x = width, y = height, z = speedNorm, w = exposure
+    Mat4 lightViewProj;     // Cascade 0 (near, crisp)
+    Mat4 lightViewProjFar;  // Cascade 1 (far, wide)
+    Vec4 cameraPos;         // xyz = pos, w = time
+    Vec4 sunDir;            // xyz = normalized toward sun, w = sunIntensity
+    Vec4 sunColor;          // rgb, w = fogDensity
+    Vec4 skyZenith;         // rgb, w = trackThemeId (0=downtown, 1=coastal, 2=midnight rain)
+    Vec4 skyHorizon;        // rgb, w = boostVignette
+    Vec4 groundAmbient;     // rgb, w = nightFactor (0=day/afternoon, 1=night)
+    Vec4 fogColor;          // rgb, w = waterLevel
+    Vec4 screenParams;      // x = width, y = height, z = speedNorm, w = exposure
+    Vec4 shadowParams;      // x = nearHalfExtent, y = farHalfExtent, z = penumbraSoftness, w = shadowStrength
+    Vec4 shadowTexelInfo;   // x = nearWorldPerTexel, y = farWorldPerTexel, z = nearDepthSpan, w = farDepthSpan
 };
 
 struct alignas(16) ObjectUniforms {
