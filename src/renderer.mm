@@ -170,6 +170,29 @@ void MetalRenderer::createPipelines(MTKView* view) {
         if (!shadowPipeline_) NSLog(@"shadowPipeline error: %@", err);
     }
 
+    // 2b. Planar reflection pipelines (single-sampled linear HDR RGBA16Float)
+    {
+        MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
+        d.vertexFunction = [lib newFunctionWithName:@"sky_vertex"];
+        d.fragmentFunction = [lib newFunctionWithName:@"sky_fragment"];
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+        d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        d.rasterSampleCount = 1;
+        reflSkyPipeline_ = [device_ newRenderPipelineStateWithDescriptor:d error:&err];
+        if (!reflSkyPipeline_) NSLog(@"reflSkyPipeline error: %@", err);
+    }
+    {
+        MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
+        d.vertexFunction = [lib newFunctionWithName:@"scene_vertex"];
+        d.fragmentFunction = [lib newFunctionWithName:@"scene_fragment"];
+        d.vertexDescriptor = vDesc;
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+        d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        d.rasterSampleCount = 1;
+        reflScenePipeline_ = [device_ newRenderPipelineStateWithDescriptor:d error:&err];
+        if (!reflScenePipeline_) NSLog(@"reflScenePipeline error: %@", err);
+    }
+
     // 3. Main opaque scene pipeline
     {
         MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
@@ -298,6 +321,13 @@ void MetalRenderer::createPipelines(MTKView* view) {
         sh.tAddressMode = MTLSamplerAddressModeClampToEdge;
         sh.compareFunction = MTLCompareFunctionLessEqual;
         shadowSampler_ = [device_ newSamplerStateWithDescriptor:sh];
+
+        MTLSamplerDescriptor* rs = [[MTLSamplerDescriptor alloc] init];
+        rs.minFilter = MTLSamplerMinMagFilterLinear;
+        rs.magFilter = MTLSamplerMinMagFilterLinear;
+        rs.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        rs.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        reflSampler_ = [device_ newSamplerStateWithDescriptor:rs];
     }
 
     // 2048x2048 Shadow Map texture
@@ -316,6 +346,45 @@ void MetalRenderer::createTexturesFallback() {
     CpuTexture solid{4, 4, std::vector<uint8_t>(4 * 4 * 4, 255)};
     id<MTLTexture> fallback = uploadCpuTexture(solid);
     trackTextures_.fill(fallback);
+
+    MTLTextureDescriptor* rd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                  width:1
+                                                                                 height:1
+                                                                              mipmapped:NO];
+    rd.usage = MTLTextureUsageShaderRead;
+    rd.storageMode = MTLStorageModeShared;
+    fallbackReflTex_ = [device_ newTextureWithDescriptor:rd];
+    uint16_t zeroPixel[4] = {0, 0, 0, 0};
+    [fallbackReflTex_ replaceRegion:MTLRegionMake2D(0, 0, 1, 1)
+                        mipmapLevel:0
+                          withBytes:zeroPixel
+                        bytesPerRow:sizeof(zeroPixel)];
+}
+
+void MetalRenderer::ensureReflectionTargets(uint32_t width, uint32_t height) {
+    uint32_t rw = std::max(64u, width / 2u);
+    uint32_t rh = std::max(64u, height / 2u);
+    if (reflectionTex_ && reflectionDepthTex_ && reflWidth_ == rw && reflHeight_ == rh) {
+        return;
+    }
+    reflWidth_ = rw;
+    reflHeight_ = rh;
+
+    MTLTextureDescriptor* cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                  width:rw
+                                                                                 height:rh
+                                                                              mipmapped:NO];
+    cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    cd.storageMode = MTLStorageModePrivate;
+    reflectionTex_ = [device_ newTextureWithDescriptor:cd];
+
+    MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                  width:rw
+                                                                                 height:rh
+                                                                              mipmapped:NO];
+    dd.usage = MTLTextureUsageRenderTarget;
+    dd.storageMode = MTLStorageModePrivate;
+    reflectionDepthTex_ = [device_ newTextureWithDescriptor:dd];
 }
 
 id<MTLTexture> MetalRenderer::uploadCpuTexture(const CpuTexture& tex) {
@@ -425,6 +494,100 @@ static Mat4 invertMatrix(const Mat4& m) {
     return out;
 }
 
+static Mat4 makeReflectY(float planeY) {
+    Mat4 r = Mat4::identity();
+    r.m[5] = -1.0f;
+    r.m[13] = 2.0f * planeY;
+    return r;
+}
+
+void MetalRenderer::drawSceneOpaque(id<MTLRenderCommandEncoder> enc,
+                                    const GameEngine& game,
+                                    const TrackData& track,
+                                    const TrackThemeInfo& th) {
+    auto makeObj = [&](const Mat4& model, const GpuMesh& gm, const Vec3& tint = {1, 1, 1}, float emissive = -1.0f) {
+        ObjectUniforms ou;
+        ou.model = model;
+        float w = (gm.material == MaterialKind::Emissive)
+            ? ((emissive >= 0.0f) ? emissive : gm.emissive)
+            : 1.0f;
+        ou.tint = {tint.x, tint.y, tint.z, w};
+        ou.matParams = {gm.roughness, gm.metallic, gm.clearcoat, static_cast<float>(gm.material)};
+        ou.uvScale = {gm.uScale, gm.vScale, gm.receivesShadow ? 1.0f : 0.0f, static_cast<float>(gm.texture)};
+        return ou;
+    };
+
+    const Vec3 wheelOffsets[4] = {
+        { 0.96f, 0.37f,  1.34f}, // front left (+X is screen-left in car right-handed basis)
+        {-0.96f, 0.37f,  1.34f}, // front right
+        { 0.99f, 0.37f, -1.32f}, // rear left
+        {-0.99f, 0.37f, -1.32f}, // rear right
+    };
+
+    Mat4 idMat = Mat4::identity();
+    for (const auto& gm : trackMeshes_) {
+        if (gm.texture == TextureKind::Water) continue;
+        drawMesh(enc, gm, makeObj(idMat, gm));
+    }
+
+    // Gantry Countdown Lights (5 red -> green pods!)
+    {
+        float cd = game.countdownTimer();
+        bool isCounting = (game.phase() == GamePhase::Countdown || (game.phase() == GamePhase::Paused && cd > 0.0f));
+        bool isGo = (game.phase() == GamePhase::Racing && game.buildHudSnapshot(60).goBannerTimer > 0.0f);
+        for (int k = 0; k < 5; ++k) {
+            Vec3 col(0.14f, 0.08f, 0.08f);
+            float em = 0.6f;
+            if (isCounting) {
+                float threshold = 3.0f - k * 0.55f;
+                if (cd <= threshold) {
+                    col = {1.0f, 0.08f, 0.06f};
+                    em = 3.2f;
+                }
+            } else if (isGo) {
+                col = {0.10f, 1.0f, 0.34f};
+                em = 3.2f;
+            }
+            Mat4 lm = Mat4::translation(track.gantryLightPositions[k]);
+            drawMesh(enc, lightPodMesh_, makeObj(lm, lightPodMesh_, col, em));
+        }
+    }
+
+    // GT Cars (body, accent, trim, glass, headlights, brake lights, 4 rotating wheels!)
+    for (const auto& car : game.cars()) {
+        const CarSpec& spec = kCarSpecs[car.specIndex];
+        Mat4 carM = car.buildModelMatrix();
+
+        drawMesh(enc, carMeshes_.body, makeObj(carM, carMeshes_.body, spec.bodyColor));
+        drawMesh(enc, carMeshes_.accent, makeObj(carM, carMeshes_.accent, spec.accentColor));
+        drawMesh(enc, carMeshes_.darkTrim, makeObj(carM, carMeshes_.darkTrim));
+        drawMesh(enc, carMeshes_.glass, makeObj(carM, carMeshes_.glass));
+
+        float headGlow = (th.nightFactor > 0.4f) ? 3.2f : 1.8f;
+        drawMesh(enc, carMeshes_.headlights, makeObj(carM, carMeshes_.headlights, {1, 1, 1}, headGlow));
+
+        float brakeGlow = (car.brake > 0.1f || car.drifting) ? 3.6f : (th.nightFactor > 0.4f ? 1.8f : 0.95f);
+        drawMesh(enc, carMeshes_.brakeLights, makeObj(carM, carMeshes_.brakeLights, {1, 1, 1}, brakeGlow));
+
+        // 4 spinning/steering wheels
+        for (int w = 0; w < 4; ++w) {
+            float steer = (w < 2) ? car.steerAngle : 0.0f;
+            Mat4 wm = carM * Mat4::translation(wheelOffsets[w]) * Mat4::rotationY(steer) * Mat4::rotationX(car.wheelSpin);
+            drawMesh(enc, carMeshes_.wheelTire, makeObj(wm, carMeshes_.wheelTire));
+            drawMesh(enc, carMeshes_.wheelRim, makeObj(wm, carMeshes_.wheelRim, {0.95f, 0.96f, 1.0f}));
+        }
+
+        // Nitro exhaust flames!
+        if (car.boosting) {
+            float flicker = 0.85f + 0.35f * std::sin(game.worldTime() * 58.0f + car.id * 2.1f);
+            for (float sx : {-0.36f, 0.36f}) {
+                Mat4 fm = carM * Mat4::translation({sx, 0.28f, -2.42f}) * Mat4::scale({0.95f, 0.95f, flicker * 1.45f});
+                drawMesh(enc, carMeshes_.flame, makeObj(fm, carMeshes_.flame, {1, 1, 1}, 3.6f));
+            }
+        }
+    }
+}
+
 void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
                            MTLRenderPassDescriptor* mainPassDesc,
                            const GameEngine& game,
@@ -435,6 +598,9 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
     const CameraState& cam = game.camera();
     const CarState& player = game.cars()[0];
 
+    ensureReflectionTargets(static_cast<uint32_t>(std::max(width, 64.0f)),
+                            static_cast<uint32_t>(std::max(height, 64.0f)));
+
     // Generate mipmaps lazily? Using mipFilter Linear with single level is fine, or generate once in upload.
     // Let's compute matrices
     float aspect = width / std::max(height, 1.0f);
@@ -442,6 +608,15 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
     Mat4 proj = Mat4::perspective(cam.fovDeg * kDegToRad, aspect, 0.35f, 2200.0f);
     Mat4 viewProj = proj * view;
     Mat4 invViewProj = invertMatrix(viewProj);
+
+    // Planar reflection camera mirrored across y = waterLevel
+    const float waterY = th.waterLevel;
+    const bool doReflection = (cam.pos.y > waterY + 0.05f) && reflectionTex_ && reflectionDepthTex_ &&
+                              reflSkyPipeline_ && reflScenePipeline_;
+    Mat4 reflView = view * makeReflectY(waterY);
+    Mat4 reflViewProj = proj * reflView;
+    Mat4 reflInvViewProj = invertMatrix(reflViewProj);
+    Vec3 reflCamPos = {cam.pos.x, 2.0f * waterY - cam.pos.y, cam.pos.z};
 
     // Shadow frustum follows player smoothly!
     Vec3 sunDir = normalize(th.sunDir);
@@ -461,6 +636,7 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
     fu.viewProj = viewProj;
     fu.invViewProj = invViewProj;
     fu.lightViewProj = lightViewProj;
+    fu.reflViewProj = reflViewProj;
     fu.cameraPos = Vec4(cam.pos, game.worldTime());
     fu.sunDir = Vec4(sunDir, 1.25f);
     fu.sunColor = Vec4(th.sunColor, th.fogDensity);
@@ -469,6 +645,8 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
     fu.groundAmbient = Vec4(th.groundAmbient, th.nightFactor);
     fu.fogColor = Vec4(th.fogColor, th.waterLevel);
     fu.screenParams = {width, height, clampf(std::fabs(player.speed) / 85.0f, 0.0f, 1.0f), th.exposure};
+    fu.clipPlane = {0.0f, 0.0f, 0.0f, 0.0f};
+    fu.reflParams = {doReflection ? 1.0f : 0.0f, 0.0f, waterY, 0.035f};
 
     auto makeObj = [&](const Mat4& model, const GpuMesh& gm, const Vec3& tint = {1, 1, 1}, float emissive = -1.0f) {
         ObjectUniforms ou;
@@ -556,13 +734,62 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
     if (!addVerts.empty())   std::memcpy(particleAddBuf_[slot].contents,   addVerts.data(),   addVerts.size() * sizeof(ParticleVertex));
     if (!skidVerts.empty())  std::memcpy(skidBuf_[slot].contents,          skidVerts.data(),  skidVerts.size() * sizeof(ParticleVertex));
 
-    // --- PASS 2: Main 3D Scene ---
+    // --- PASS 2: Half-res Linear HDR Planar Reflection ---
+    if (doReflection) {
+        FrameUniforms rfu = fu;
+        rfu.viewProj = reflViewProj;
+        rfu.invViewProj = reflInvViewProj;
+        rfu.cameraPos = Vec4(reflCamPos, game.worldTime());
+        rfu.screenParams = {static_cast<float>(reflWidth_), static_cast<float>(reflHeight_),
+                            fu.screenParams.z, fu.screenParams.w};
+        // Slight margin below waterY prevents hairline shoreline gaps
+        rfu.clipPlane = {0.0f, 1.0f, 0.0f, -waterY + 0.15f};
+        rfu.reflParams = {0.0f, 1.0f, waterY, 0.0f};
+
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = reflectionTex_;
+        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.depthAttachment.texture = reflectionDepthTex_;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.clearDepth = 1.0;
+        rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+
+        id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rp];
+        [enc setFragmentSamplerState:texSampler_ atIndex:0];
+        [enc setFragmentSamplerState:shadowSampler_ atIndex:1];
+        [enc setFragmentSamplerState:reflSampler_ atIndex:2];
+        [enc setFragmentTexture:shadowMap_ atIndex:1];
+        [enc setFragmentTexture:fallbackReflTex_ atIndex:2];
+
+        // Reflected sky dome (linear HDR)
+        [enc setRenderPipelineState:reflSkyPipeline_];
+        [enc setDepthStencilState:depthOff_];
+        [enc setCullMode:MTLCullModeNone];
+        [enc setVertexBytes:&rfu length:sizeof(FrameUniforms) atIndex:0];
+        [enc setFragmentBytes:&rfu length:sizeof(FrameUniforms) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+        // Reflected opaque geometry above water plane (linear HDR)
+        [enc setRenderPipelineState:reflScenePipeline_];
+        [enc setDepthStencilState:depthWrite_];
+        [enc setCullMode:MTLCullModeNone];
+        [enc setVertexBytes:&rfu length:sizeof(FrameUniforms) atIndex:1];
+        [enc setFragmentBytes:&rfu length:sizeof(FrameUniforms) atIndex:1];
+        drawSceneOpaque(enc, game, track, th);
+
+        [enc endEncoding];
+    }
+
+    // --- PASS 3: Main 3D Scene ---
     id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:mainPassDesc];
     [enc setFragmentSamplerState:texSampler_ atIndex:0];
     [enc setFragmentSamplerState:shadowSampler_ atIndex:1];
+    [enc setFragmentSamplerState:reflSampler_ atIndex:2];
     [enc setFragmentTexture:shadowMap_ atIndex:1];
+    [enc setFragmentTexture:(doReflection ? reflectionTex_ : fallbackReflTex_) atIndex:2];
 
-    // 2a. Sky Dome
+    // 3a. Sky Dome
     [enc setRenderPipelineState:skyPipeline_];
     [enc setDepthStencilState:depthOff_];
     [enc setCullMode:MTLCullModeNone];
@@ -570,77 +797,16 @@ void MetalRenderer::render(id<MTLCommandBuffer> cmdBuf,
     [enc setFragmentBytes:&fu length:sizeof(FrameUniforms) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-    // 2b. Opaque Track & Props
+    // 3b. Opaque Track, Gantry Lights & GT Cars
     [enc setRenderPipelineState:scenePipeline_];
     [enc setDepthStencilState:depthWrite_];
     [enc setCullMode:MTLCullModeNone];
     [enc setVertexBytes:&fu length:sizeof(FrameUniforms) atIndex:1];
     [enc setFragmentBytes:&fu length:sizeof(FrameUniforms) atIndex:1];
+    drawSceneOpaque(enc, game, track, th);
 
+    // 3c. Animated Water Plane (alpha blended, sampling planar reflection)
     Mat4 idMat = Mat4::identity();
-    for (const auto& gm : trackMeshes_) {
-        if (gm.texture == TextureKind::Water) continue;
-        drawMesh(enc, gm, makeObj(idMat, gm));
-    }
-
-    // 2c. Gantry Countdown Lights (5 red -> green pods!)
-    {
-        float cd = game.countdownTimer();
-        bool isCounting = (game.phase() == GamePhase::Countdown || (game.phase() == GamePhase::Paused && cd > 0.0f));
-        bool isGo = (game.phase() == GamePhase::Racing && game.buildHudSnapshot(60).goBannerTimer > 0.0f);
-        for (int k = 0; k < 5; ++k) {
-            Vec3 col(0.14f, 0.08f, 0.08f);
-            float em = 0.6f;
-            if (isCounting) {
-                float threshold = 3.0f - k * 0.55f;
-                if (cd <= threshold) {
-                    col = {1.0f, 0.08f, 0.06f};
-                    em = 3.2f;
-                }
-            } else if (isGo) {
-                col = {0.10f, 1.0f, 0.34f};
-                em = 3.2f;
-            }
-            Mat4 lm = Mat4::translation(track.gantryLightPositions[k]);
-            drawMesh(enc, lightPodMesh_, makeObj(lm, lightPodMesh_, col, em));
-        }
-    }
-
-    // 2d. GT Cars (body, accent, trim, glass, headlights, brake lights, 4 rotating wheels!)
-    for (const auto& car : game.cars()) {
-        const CarSpec& spec = kCarSpecs[car.specIndex];
-        Mat4 carM = car.buildModelMatrix();
-
-        drawMesh(enc, carMeshes_.body, makeObj(carM, carMeshes_.body, spec.bodyColor));
-        drawMesh(enc, carMeshes_.accent, makeObj(carM, carMeshes_.accent, spec.accentColor));
-        drawMesh(enc, carMeshes_.darkTrim, makeObj(carM, carMeshes_.darkTrim));
-        drawMesh(enc, carMeshes_.glass, makeObj(carM, carMeshes_.glass));
-
-        float headGlow = (th.nightFactor > 0.4f) ? 3.2f : 1.8f;
-        drawMesh(enc, carMeshes_.headlights, makeObj(carM, carMeshes_.headlights, {1, 1, 1}, headGlow));
-
-        float brakeGlow = (car.brake > 0.1f || car.drifting) ? 3.6f : (th.nightFactor > 0.4f ? 1.8f : 0.95f);
-        drawMesh(enc, carMeshes_.brakeLights, makeObj(carM, carMeshes_.brakeLights, {1, 1, 1}, brakeGlow));
-
-        // 4 spinning/steering wheels
-        for (int w = 0; w < 4; ++w) {
-            float steer = (w < 2) ? car.steerAngle : 0.0f;
-            Mat4 wm = carM * Mat4::translation(wheelOffsets[w]) * Mat4::rotationY(steer) * Mat4::rotationX(car.wheelSpin);
-            drawMesh(enc, carMeshes_.wheelTire, makeObj(wm, carMeshes_.wheelTire));
-            drawMesh(enc, carMeshes_.wheelRim, makeObj(wm, carMeshes_.wheelRim, {0.95f, 0.96f, 1.0f}));
-        }
-
-        // Nitro exhaust flames!
-        if (car.boosting) {
-            float flicker = 0.85f + 0.35f * std::sin(game.worldTime() * 58.0f + car.id * 2.1f);
-            for (float sx : {-0.36f, 0.36f}) {
-                Mat4 fm = carM * Mat4::translation({sx, 0.28f, -2.42f}) * Mat4::scale({0.95f, 0.95f, flicker * 1.45f});
-                drawMesh(enc, carMeshes_.flame, makeObj(fm, carMeshes_.flame, {1, 1, 1}, 3.6f));
-            }
-        }
-    }
-
-    // 2e. Animated Water Plane (alpha blended)
     [enc setRenderPipelineState:sceneAlphaPipeline_];
     [enc setDepthStencilState:depthReadOnly_];
     for (const auto& gm : trackMeshes_) {

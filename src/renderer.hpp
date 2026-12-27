@@ -37,10 +37,15 @@ private:
 
     void createPipelines(MTKView* view);
     void createTexturesFallback();
+    void ensureReflectionTargets(uint32_t width, uint32_t height);
     GpuMesh uploadMesh(const MeshData& mesh);
     id<MTLTexture> uploadCpuTexture(const CpuTexture& tex);
     void drawMesh(id<MTLRenderCommandEncoder> enc, const GpuMesh& mesh, const ObjectUniforms& obj);
     void drawMeshShadow(id<MTLRenderCommandEncoder> enc, const GpuMesh& mesh, const ObjectUniforms& obj);
+    void drawSceneOpaque(id<MTLRenderCommandEncoder> enc,
+                         const GameEngine& game,
+                         const TrackData& track,
+                         const TrackThemeInfo& th);
 
     id<MTLDevice> device_ = nil;
     id<MTLCommandQueue> cmdQueue_ = nil;
@@ -48,6 +53,8 @@ private:
     // Pipelines
     id<MTLRenderPipelineState> skyPipeline_ = nil;
     id<MTLRenderPipelineState> shadowPipeline_ = nil;
+    id<MTLRenderPipelineState> reflSkyPipeline_ = nil;
+    id<MTLRenderPipelineState> reflScenePipeline_ = nil;
     id<MTLRenderPipelineState> scenePipeline_ = nil;
     id<MTLRenderPipelineState> sceneAlphaPipeline_ = nil;
     id<MTLRenderPipelineState> particleAlphaPipeline_ = nil;
@@ -63,9 +70,17 @@ private:
     // Samplers
     id<MTLSamplerState> texSampler_ = nil;
     id<MTLSamplerState> shadowSampler_ = nil;
+    id<MTLSamplerState> reflSampler_ = nil;
 
     // Shadow map
     id<MTLTexture> shadowMap_ = nil;
+
+    // Half-resolution linear HDR planar reflection targets
+    id<MTLTexture> reflectionTex_ = nil;
+    id<MTLTexture> reflectionDepthTex_ = nil;
+    id<MTLTexture> fallbackReflTex_ = nil;
+    uint32_t reflWidth_ = 0;
+    uint32_t reflHeight_ = 0;
 
     // Track & car GPU assets
     std::vector<GpuMesh> trackMeshes_;
